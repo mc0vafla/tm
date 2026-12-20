@@ -1852,7 +1852,7 @@ static void render_mem_and_disks(int y, int x, int w, int h) {
     if (ry + 1 < y + h - 1) { draw_mem_row(ry, x + 1, mem_w, "Avail", g_mem.avail_kb, g_mem.avail_pct); ry += 2; }
     if (ry + 1 < y + h - 1) { draw_mem_row(ry, x + 1, mem_w, "Cache", cached_kb, g_mem.cached_pct); ry += 2; }
     if (ry + 1 < y + h - 1) { draw_mem_row(ry, x + 1, mem_w, "Free", g_mem.free_kb, g_mem.free_pct); ry += 2; }
-    if (ry + 1 < y + h - 1 && g_mem.swap_total_kb > 0) {
+    if (disk_w < 14 && ry + 1 < y + h - 1 && g_mem.swap_total_kb > 0) {
         uint64_t sw_used = g_mem.swap_total_kb > g_mem.swap_free_kb ? g_mem.swap_total_kb - g_mem.swap_free_kb : 0;
         draw_mem_row(ry, x + 1, mem_w, "Swap", sw_used, g_mem.swap_pct);
     }
