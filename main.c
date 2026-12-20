@@ -862,11 +862,11 @@ static void gpu_init(void) {
         memset(g, 0, sizeof(*g));
         copy_str(g->drm_path, sizeof(g->drm_path), base);
         if (strncmp(vendor_s, "0x1002", 6) == 0)
-            snprintf(g->name, sizeof(g->name), "AMD GPU (%.48s)", de->d_name);
+            copy_str(g->name, sizeof(g->name), "AMD GPU");
         else if (strncmp(vendor_s, "0x8086", 6) == 0)
-            snprintf(g->name, sizeof(g->name), "Intel GPU (%.48s)", de->d_name);
+            copy_str(g->name, sizeof(g->name), "Intel GPU");
         else if (is_nv)
-            snprintf(g->name, sizeof(g->name), "NVIDIA GPU (%.48s)", de->d_name);
+            copy_str(g->name, sizeof(g->name), "NVIDIA GPU");
         else continue;
         char hdir[PATH_BUF];
         snprintf(hdir, sizeof(hdir), "%.490s/hwmon", base);
