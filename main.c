@@ -1834,25 +1834,43 @@ static void render_mem_and_disks(int y, int x, int w, int h) {
         if (disk_w < 14) { disk_w = 0; mem_w = w - 2; }
     }
 
+    int show_mem_swap = (disk_w < 14 && g_mem.swap_total_kb > 0);
+    int n_rows = 4 + show_mem_swap;
+    int inner_h = h - 2;
+    int spare = inner_h - (1 + n_rows * 2);
+    if (spare < 0) spare = 0;
+    int top_pad = (spare >= 2) ? 1 : 0;
+    int after_tot = (spare - top_pad >= 1) ? 1 : 0;
+    int rem_spare = spare - top_pad - after_tot;
+    if (rem_spare >= 2 && top_pad == 1) {
+        int extra_top = rem_spare / 2;
+        if (extra_top > 2) extra_top = 2;
+        top_pad += extra_top;
+        rem_spare -= extra_top;
+    }
+    int row_gap = (rem_spare >= n_rows) ? 1 : 0;
+    int tot_y = y + 1 + top_pad;
+
     char tot_s[20];
     fmt_bytes(g_mem.total_kb * 1024ULL, tot_s, sizeof(tot_s), false);
-    ob_move(y + 1, x + 1);
+    ob_move(tot_y, x + 1);
     ob_fg(C_TITLE); ob_str("Total:");
     int tx = x + 1 + mem_w - (int)strlen(tot_s);
     if (tx > x + 7) {
-        ob_move(y + 1, tx);
+        ob_move(tot_y, tx);
         ob_fg(C_ACCENT); ob_str(tot_s);
     }
 
     uint64_t used_kb = g_mem.total_kb > g_mem.avail_kb ? g_mem.total_kb - g_mem.avail_kb : 0;
     uint64_t cached_kb = g_mem.cached_kb + g_mem.buffers_kb + g_mem.sreclaim_kb;
 
-    int ry = y + 2;
-    if (ry + 1 < y + h - 1) { draw_mem_row(ry, x + 1, mem_w, "Used", used_kb, g_mem.used_pct); ry += 2; }
-    if (ry + 1 < y + h - 1) { draw_mem_row(ry, x + 1, mem_w, "Avail", g_mem.avail_kb, g_mem.avail_pct); ry += 2; }
-    if (ry + 1 < y + h - 1) { draw_mem_row(ry, x + 1, mem_w, "Cache", cached_kb, g_mem.cached_pct); ry += 2; }
-    if (ry + 1 < y + h - 1) { draw_mem_row(ry, x + 1, mem_w, "Free", g_mem.free_kb, g_mem.free_pct); ry += 2; }
-    if (disk_w < 14 && ry + 1 < y + h - 1 && g_mem.swap_total_kb > 0) {
+    int ry = tot_y + 1 + after_tot;
+    int step = 2 + row_gap;
+    if (ry + 1 < y + h - 1) { draw_mem_row(ry, x + 1, mem_w, "Used", used_kb, g_mem.used_pct); ry += step; }
+    if (ry + 1 < y + h - 1) { draw_mem_row(ry, x + 1, mem_w, "Avail", g_mem.avail_kb, g_mem.avail_pct); ry += step; }
+    if (ry + 1 < y + h - 1) { draw_mem_row(ry, x + 1, mem_w, "Cache", cached_kb, g_mem.cached_pct); ry += step; }
+    if (ry + 1 < y + h - 1) { draw_mem_row(ry, x + 1, mem_w, "Free", g_mem.free_kb, g_mem.free_pct); ry += step; }
+    if (show_mem_swap && ry + 1 < y + h - 1) {
         uint64_t sw_used = g_mem.swap_total_kb > g_mem.swap_free_kb ? g_mem.swap_total_kb - g_mem.swap_free_kb : 0;
         draw_mem_row(ry, x + 1, mem_w, "Swap", sw_used, g_mem.swap_pct);
     }
