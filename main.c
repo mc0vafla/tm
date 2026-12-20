@@ -1,0 +1,2721 @@
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <limits.h>
+#include <net/if.h>
+#include <poll.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/types.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_CORES       128
+#define MAX_DISKS       16
+#define MAX_NET_IFACES  16
+#define MAX_GPUS        8
+#define MAX_HIST        128
+#define UID_CACHE_SIZE  128
+#define FILTER_MAX      64
+#define PATH_BUF        512
+#define SCRATCH_SZ      16384
+
+typedef struct { uint8_t r, g, b; } rgb_t;
+
+static const rgb_t C_BG        = { 28,  25,  24 };
+static const rgb_t C_BORDER    = { 112, 104, 102 };
+static const rgb_t C_BORDER_HI = { 214, 165, 138 };
+static const rgb_t C_TITLE     = { 226, 178, 152 };
+static const rgb_t C_TEXT      = { 224, 214, 206 };
+static const rgb_t C_DIM       = { 142, 132, 128 };
+static const rgb_t C_DARK_BAR  = { 96,  90,  86 };
+static const rgb_t C_ACCENT    = { 217, 124, 124 };
+static const rgb_t C_CPU_LO    = { 126, 200, 198 };
+static const rgb_t C_CPU_MID   = { 226, 198, 156 };
+static const rgb_t C_CPU_HI    = { 222, 110, 112 };
+static const rgb_t C_NET_RX    = { 126, 200, 198 };
+static const rgb_t C_NET_TX    = { 217, 124, 124 };
+static const rgb_t C_WARN      = { 232, 192, 122 };
+static const rgb_t C_SEL_BG    = { 68,  58,  56 };
+static const rgb_t C_PANEL_HI  = { 174, 196, 192 };
+
+static rgb_t lerp_rgb(rgb_t a, rgb_t b, double t) {
+    if (t <= 0.0) return a;
+    if (t >= 1.0) return b;
+    rgb_t out = {
+        (uint8_t)(a.r + (b.r - a.r) * t),
+        (uint8_t)(a.g + (b.g - a.g) * t),
+        (uint8_t)(a.b + (b.b - a.b) * t)
+    };
+    return out;
+}
+
+static rgb_t heat_color(double pct) {
+    if (pct < 0.0) pct = 0.0;
+    if (pct > 100.0) pct = 100.0;
+    if (pct < 50.0) return lerp_rgb(C_CPU_LO, C_CPU_MID, pct / 50.0);
+    return lerp_rgb(C_CPU_MID, C_CPU_HI, (pct - 50.0) / 50.0);
+}
+
+static int utf8_width(const char *s) {
+    int w = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if ((*p & 0xC0u) != 0x80u) w++;
+    }
+    return w;
+}
+
+static void copy_str(char *dst, size_t dst_sz, const char *src) {
+    if (dst_sz == 0) return;
+    size_t n = strlen(src);
+    if (n >= dst_sz) n = dst_sz - 1;
+    memmove(dst, src, n);
+    dst[n] = '\0';
+}
+
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+} outbuf_t;
+
+static outbuf_t g_out = {0};
+static char g_scratch[SCRATCH_SZ];
+
+static void ob_reserve(size_t extra) {
+    if (g_out.len + extra + 1 <= g_out.cap) return;
+    size_t ncap = g_out.cap ? g_out.cap * 2 : 16384;
+    while (ncap < g_out.len + extra + 1) ncap *= 2;
+    char *p = realloc(g_out.data, ncap);
+    if (!p) _exit(1);
+    g_out.data = p;
+    g_out.cap = ncap;
+}
+
+static inline void ob_clear(void) { g_out.len = 0; }
+
+static inline void ob_raw(const char *s, size_t n) {
+    ob_reserve(n);
+    memcpy(g_out.data + g_out.len, s, n);
+    g_out.len += n;
+}
+
+static inline void ob_str(const char *s) { ob_raw(s, strlen(s)); }
+
+static void ob_str_clip(const char *s, int max_cols) {
+    if (max_cols <= 0) return;
+    const unsigned char *p = (const unsigned char *)s;
+    int cols = 0;
+    while (*p && cols < max_cols) {
+        size_t clen = 1;
+        if ((*p & 0xE0u) == 0xC0u) clen = 2;
+        else if ((*p & 0xF0u) == 0xE0u) clen = 3;
+        else if ((*p & 0xF8u) == 0xF0u) clen = 4;
+        ob_raw((const char *)p, clen);
+        p += clen;
+        cols++;
+    }
+}
+
+static void ob_fmt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void ob_fmt(const char *fmt, ...) {
+    ob_reserve(256);
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(g_out.data + g_out.len, g_out.cap - g_out.len, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if ((size_t)n >= g_out.cap - g_out.len) {
+        ob_reserve((size_t)n + 16);
+        va_start(ap, fmt);
+        n = vsnprintf(g_out.data + g_out.len, g_out.cap - g_out.len, fmt, ap);
+        va_end(ap);
+    }
+    if (n > 0) g_out.len += (size_t)n;
+}
+
+static inline void ob_move(int r, int c) {
+    if (r < 0) r = 0;
+    if (c < 0) c = 0;
+    ob_fmt("\x1b[%d;%dH", r + 1, c + 1);
+}
+
+static inline void ob_fg(rgb_t c) { ob_fmt("\x1b[38;2;%u;%u;%um", c.r, c.g, c.b); }
+static inline void ob_bg(rgb_t c) { if (c.r == C_BG.r && c.g == C_BG.g && c.b == C_BG.b) ob_raw("\x1b[49m", 5); else ob_fmt("\x1b[48;2;%u;%u;%um", c.r, c.g, c.b); }
+static inline void ob_reset(void) { ob_raw("\x1b[0m", 4); }
+
+static void ob_flush(void) {
+    size_t off = 0;
+    while (off < g_out.len) {
+        ssize_t w = write(STDOUT_FILENO, g_out.data + off, g_out.len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        off += (size_t)w;
+    }
+}
+
+static void ob_block_v(int level) {
+    static const char *blk[9] = { " ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█" };
+    if (level < 0) level = 0;
+    if (level > 8) level = 8;
+    ob_str(blk[level]);
+}
+
+typedef struct {
+    float vals[MAX_HIST];
+    int   head;
+    int   count;
+} hist_t;
+
+static void hist_push(hist_t *h, float v) {
+    h->vals[h->head] = v;
+    h->head = (h->head + 1) % MAX_HIST;
+    if (h->count < MAX_HIST) h->count++;
+}
+
+static float hist_get_rev(const hist_t *h, int idx_from_newest) {
+    if (idx_from_newest < 0 || idx_from_newest >= h->count) return 0.0f;
+    int p = (h->head - 1 - idx_from_newest + MAX_HIST) % MAX_HIST;
+    return h->vals[p];
+}
+
+typedef struct {
+    uint64_t user, nice, sys, idle, iowait, irq, softirq, steal;
+    double   usage;
+} core_stat_t;
+
+typedef struct {
+    char        model[64];
+    int         num_cores;
+    core_stat_t prev[MAX_CORES + 1];
+    core_stat_t cur[MAX_CORES + 1];
+    double      total_usage;
+    double      freq_ghz;
+    double      load1, load5, load15;
+    double      uptime_sec;
+    double      temp_c;
+    double      power_w;
+    bool        has_temp;
+    bool        has_power;
+    uint64_t    prev_energy_uj;
+    hist_t      hist_total;
+    bool        has_bat;
+    int         bat_pct;
+    double      bat_watts;
+    char        bat_status[16];
+} cpu_data_t;
+
+typedef struct {
+    bool     present;
+    bool     is_nvidia;
+    char     name[64];
+    char     drm_path[PATH_BUF];
+    char     hwmon_path[PATH_BUF];
+    double   util_pct;
+    double   mem_util_pct;
+    double   enc_pct;
+    double   dec_pct;
+    double   temp_c;
+    double   power_w;
+    uint32_t clk_mhz;
+    uint32_t mem_clk_mhz;
+    uint64_t vram_total;
+    uint64_t vram_used;
+    int      pstate;
+    double   tx_bps;
+    double   rx_bps;
+    hist_t   hist_util;
+} gpu_info_t;
+
+typedef struct {
+    uint64_t total_kb;
+    uint64_t free_kb;
+    uint64_t avail_kb;
+    uint64_t cached_kb;
+    uint64_t buffers_kb;
+    uint64_t sreclaim_kb;
+    uint64_t swap_total_kb;
+    uint64_t swap_free_kb;
+    double   used_pct, avail_pct, cached_pct, free_pct, swap_pct;
+    hist_t   hist_used, hist_avail, hist_cached, hist_free;
+} mem_data_t;
+
+typedef struct {
+    char     mount[64];
+    char     label[24];
+    char     dev[64];
+    char     dev_base[32];
+    uint64_t total_b;
+    uint64_t used_b;
+    uint64_t free_b;
+    double   used_pct;
+    uint64_t prev_io_ms;
+    uint64_t prev_read_sec;
+    uint64_t prev_write_sec;
+    double   io_pct;
+    double   read_bps;
+    double   write_bps;
+    bool     seen_io;
+} disk_info_t;
+
+typedef struct {
+    char     name[32];
+    char     ip[46];
+    uint64_t rx_bytes, tx_bytes;
+    uint64_t prev_rx, prev_tx;
+    double   rx_bps, tx_bps;
+    double   rx_top, tx_top;
+    bool     valid;
+    hist_t   hist_rx;
+    hist_t   hist_tx;
+} net_iface_t;
+
+typedef struct {
+    pid_t    pid;
+    pid_t    ppid;
+    char     state;
+    char     comm[32];
+    char     cmd[96];
+    uid_t    uid;
+    char     user[24];
+    int      threads;
+    uint64_t utime;
+    uint64_t stime;
+    uint64_t rss_pages;
+    uint64_t vsize_b;
+    int      nice_val;
+    double   cpu_pct;
+    uint64_t mem_b;
+    int      depth;
+    bool     tree_last;
+} proc_entry_t;
+
+typedef struct {
+    pid_t    pid;
+    uint64_t ticks;
+} proc_prev_t;
+
+typedef struct {
+    uid_t uid;
+    char  name[24];
+    bool  valid;
+} uid_cache_t;
+
+typedef enum {
+    SORT_CPU = 0,
+    SORT_MEM,
+    SORT_PID,
+    SORT_NAME,
+    SORT_THREADS,
+    SORT_USER,
+    SORT_COUNT
+} sort_mode_t;
+
+static const char *SORT_NAMES[SORT_COUNT] = {
+    "cpu", "memory", "pid", "program", "threads", "user"
+};
+
+typedef enum {
+    MODE_NORMAL = 0,
+    MODE_FILTER,
+    MODE_INFO,
+    MODE_SIGNALS,
+    MODE_NICE,
+    MODE_CONFIRM_KILL,
+    MODE_MENU
+} ui_mode_t;
+
+static struct termios g_orig_term;
+static bool           g_term_raw = false;
+static volatile sig_atomic_t g_running = 1;
+static volatile sig_atomic_t g_resized = 0;
+
+static int            g_rows = 40, g_cols = 120;
+static long           g_page_size = 4096;
+
+static cpu_data_t     g_cpu;
+static gpu_info_t     g_gpus[MAX_GPUS];
+static int            g_gpu_count = 0;
+static mem_data_t     g_mem;
+static disk_info_t    g_disks[MAX_DISKS];
+static int            g_disk_count = 0;
+static net_iface_t    g_nets[MAX_NET_IFACES];
+static int            g_net_count = 0;
+static int            g_net_sel = 0;
+static bool           g_net_user_picked = false;
+static bool           g_net_auto = true;
+static bool           g_net_zero = false;
+static bool           g_net_sync = false;
+
+static proc_entry_t  *g_procs = NULL;
+static proc_entry_t **g_view = NULL;
+static proc_prev_t   *g_proc_prev = NULL;
+static proc_entry_t **g_tmp_view = NULL;
+static uint8_t       *g_tree_used = NULL;
+static int            g_proc_cap = 0;
+static int            g_proc_count = 0;
+static int            g_view_count = 0;
+static int            g_proc_prev_count = 0;
+static uint64_t       g_prev_total_ticks = 0;
+static uint64_t       g_cur_total_ticks = 0;
+static uid_cache_t    g_uid_cache[UID_CACHE_SIZE];
+
+static bool           g_show_cpu  = true;
+static bool           g_show_gpu  = true;
+static bool           g_use_nvml  = false;
+static bool           g_show_mem  = true;
+static bool           g_show_net  = true;
+static bool           g_show_proc = true;
+
+static int            g_interval_ms = 2000;
+static sort_mode_t    g_sort_mode = SORT_MEM;
+static bool           g_sort_rev = false;
+static bool           g_tree_mode = false;
+static bool           g_per_core = false;
+static bool           g_proc_paused = false;
+static bool           g_follow_pid = false;
+static pid_t          g_followed_pid = -1;
+
+static int            g_sel_idx = 0;
+static int            g_scroll_off = 0;
+static char           g_filter[FILTER_MAX] = "";
+static int            g_filter_len = 0;
+static ui_mode_t      g_mode = MODE_NORMAL;
+static int            g_sig_sel = 0;
+static int            g_pending_sig = 0;
+static pid_t          g_pending_pid = -1;
+static char           g_pending_sig_name[24] = "";
+static char           g_pending_comm[32] = "";
+static char           g_nice_buf[8] = "";
+static char           g_status_msg[96] = "";
+static double         g_status_until = 0.0;
+static double         g_last_sample_ts = 0.0;
+static double         g_last_disk_ts = 0.0;
+static bool           g_pending_g = false;
+
+static int            g_proc_y = 0, g_proc_x = 0, g_proc_w = 0, g_proc_h = 0;
+static int            g_proc_list_y = 0, g_proc_list_h = 0;
+static bool           g_dragging_sb = false;
+
+typedef struct { int num; const char *name; const char *desc; } sig_item_t;
+static const sig_item_t g_signals[] = {
+    { SIGTERM, "SIGTERM (15)", "Graceful terminate" },
+    { SIGKILL, "SIGKILL (9)",  "Force kill" },
+    { SIGHUP,  "SIGHUP  (1)",  "Hangup / reload" },
+    { SIGINT,  "SIGINT  (2)",  "Interrupt" },
+    { SIGSTOP, "SIGSTOP (19)", "Stop / pause" },
+    { SIGCONT, "SIGCONT (18)", "Continue" },
+    { SIGUSR1, "SIGUSR1 (10)", "User signal 1" },
+    { SIGUSR2, "SIGUSR2 (12)", "User signal 2" },
+};
+#define NUM_SIG_ITEMS ((int)(sizeof(g_signals) / sizeof(g_signals[0])))
+
+static void ensure_proc_cap(int need) {
+    if (need <= g_proc_cap) return;
+    int ncap = g_proc_cap ? g_proc_cap * 2 : 128;
+    while (ncap < need) ncap *= 2;
+    proc_entry_t  *np  = realloc(g_procs, (size_t)ncap * sizeof(proc_entry_t));
+    proc_entry_t **nv  = realloc(g_view, (size_t)ncap * sizeof(proc_entry_t *));
+    proc_prev_t   *npp = realloc(g_proc_prev, (size_t)ncap * sizeof(proc_prev_t));
+    proc_entry_t **nt  = realloc(g_tmp_view, (size_t)ncap * sizeof(proc_entry_t *));
+    uint8_t       *nu  = realloc(g_tree_used, (size_t)ncap * sizeof(uint8_t));
+    if (!np || !nv || !npp || !nt || !nu) _exit(1);
+    g_procs = np;
+    g_view = nv;
+    g_proc_prev = npp;
+    g_tmp_view = nt;
+    g_tree_used = nu;
+    g_proc_cap = ncap;
+}
+
+static void free_all_mem(void) {
+    free(g_procs);
+    free(g_view);
+    free(g_proc_prev);
+    free(g_tmp_view);
+    free(g_tree_used);
+    free(g_out.data);
+    g_procs = NULL;
+    g_view = NULL;
+    g_proc_prev = NULL;
+    g_tmp_view = NULL;
+    g_tree_used = NULL;
+    g_out.data = NULL;
+    g_proc_cap = 0;
+}
+
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void set_status(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_status_msg, sizeof(g_status_msg), fmt, ap);
+    va_end(ap);
+    g_status_until = now_sec() + 2.5;
+}
+
+static ssize_t read_file_fast(const char *path, char *buf, size_t max_len) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t tot = 0;
+    while (tot < max_len - 1) {
+        ssize_t r = read(fd, buf + tot, max_len - 1 - tot);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (r == 0) break;
+        tot += (size_t)r;
+    }
+    close(fd);
+    buf[tot] = '\0';
+    return (ssize_t)tot;
+}
+
+static bool read_uint64_file(const char *path, uint64_t *out) {
+    char buf[64];
+    if (read_file_fast(path, buf, sizeof(buf)) <= 0) return false;
+    char *end = NULL;
+    unsigned long long v = strtoull(buf, &end, 10);
+    if (end == buf) return false;
+    *out = (uint64_t)v;
+    return true;
+}
+
+static void fmt_bytes(uint64_t b, char *out, size_t n, bool bits) {
+    static const char *bu[] = { "B", "KiB", "MiB", "GiB", "TiB" };
+    static const char *bi[] = { "bps", "Kbps", "Mbps", "Gbps", "Tbps" };
+    double v = bits ? (double)b * 8.0 : (double)b;
+    double div = bits ? 1000.0 : 1024.0;
+    int i = 0;
+    while (v >= div && i < 4) { v /= div; i++; }
+    if (i == 0 || v >= 100.0) snprintf(out, n, "%.0f %s", v, bits ? bi[i] : bu[i]);
+    else if (v >= 10.0) snprintf(out, n, "%.1f %s", v, bits ? bi[i] : bu[i]);
+    else snprintf(out, n, "%.2f %s", v, bits ? bi[i] : bu[i]);
+}
+
+static void fmt_bytes_short(uint64_t b, char *out, size_t n) {
+    static const char *u[] = { "B", "K", "M", "G", "T" };
+    double v = (double)b;
+    int i = 0;
+    while (v >= 1024.0 && i < 4) { v /= 1024.0; i++; }
+    if (i == 0 || v >= 10.0) snprintf(out, n, "%.0f%s", v, u[i]);
+    else snprintf(out, n, "%.1f%s", v, u[i]);
+}
+
+static void fmt_uptime(double sec, char *out, size_t n) {
+    uint64_t s = (uint64_t)(sec < 0 ? 0 : sec);
+    uint64_t d = s / 86400; s %= 86400;
+    uint64_t h = s / 3600;  s %= 3600;
+    uint64_t m = s / 60;    s %= 60;
+    if (d > 0) snprintf(out, n, "%lud %02lu:%02lu:%02lu",
+                        (unsigned long)d, (unsigned long)h,
+                        (unsigned long)m, (unsigned long)s);
+    else snprintf(out, n, "%02lu:%02lu:%02lu",
+                  (unsigned long)h, (unsigned long)m, (unsigned long)s);
+}
+
+static bool str_contains_ci(const char *hay, const char *needle) {
+    if (!*needle) return true;
+    size_t nlen = strlen(needle);
+    for (; *hay; hay++) {
+        if (strncasecmp(hay, needle, nlen) == 0) return true;
+    }
+    return false;
+}
+
+static const char *lookup_uid(uid_t uid) {
+    unsigned h = (unsigned)uid % UID_CACHE_SIZE;
+    if (g_uid_cache[h].valid && g_uid_cache[h].uid == uid)
+        return g_uid_cache[h].name;
+    struct passwd *pw = getpwuid(uid);
+    g_uid_cache[h].uid = uid;
+    g_uid_cache[h].valid = true;
+    if (pw && pw->pw_name) copy_str(g_uid_cache[h].name, sizeof(g_uid_cache[h].name), pw->pw_name);
+    else snprintf(g_uid_cache[h].name, sizeof(g_uid_cache[h].name), "%u", (unsigned)uid);
+    return g_uid_cache[h].name;
+}
+
+static void on_sigint(int s) { (void)s; g_running = 0; }
+static void on_sigwinch(int s) { (void)s; g_resized = 1; }
+
+static void term_update_size(void) {
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0 && ws.ws_col > 0) {
+        g_rows = ws.ws_row;
+        g_cols = ws.ws_col;
+    }
+}
+
+static void term_restore(void) {
+    if (g_term_raw) {
+        const char *seq = "\x1b[?1006l\x1b[?1002l\x1b[?25h\x1b[0m\x1b[?1049l";
+        ssize_t unused = write(STDOUT_FILENO, seq, strlen(seq));
+        (void)unused;
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_orig_term);
+        g_term_raw = false;
+    }
+}
+
+static bool term_init(void) {
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return false;
+    if (tcgetattr(STDIN_FILENO, &g_orig_term) != 0) return false;
+    struct termios raw = g_orig_term;
+    raw.c_lflag &= ~(ECHO | ICANON | IEXTEN | ISIG);
+    raw.c_iflag &= ~(IXON | ICRNL | BRKINT | INPCK | ISTRIP);
+    raw.c_oflag &= ~(OPOST);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) return false;
+    g_term_raw = true;
+    atexit(term_restore);
+    const char *seq = "\x1b[?1049h\x1b[?25l\x1b[?1002h\x1b[?1006h\x1b[2J";
+    ssize_t unused = write(STDOUT_FILENO, seq, strlen(seq));
+    (void)unused;
+    term_update_size();
+    return true;
+}
+
+static void cpu_init_model(void) {
+    if (read_file_fast("/proc/cpuinfo", g_scratch, SCRATCH_SZ) <= 0) {
+        copy_str(g_cpu.model, sizeof(g_cpu.model), "CPU");
+        return;
+    }
+    char *line = g_scratch;
+    while (line) {
+        if (strncmp(line, "model name", 10) == 0) {
+            char *colon = strchr(line, ':');
+            if (colon) {
+                colon++;
+                while (*colon == ' ' || *colon == '\t') colon++;
+                char *nl = strchr(colon, '\n');
+                if (nl) *nl = '\0';
+                if (strncmp(colon, "AMD ", 4) == 0) colon += 4;
+                copy_str(g_cpu.model, sizeof(g_cpu.model), colon);
+                char *p = strstr(g_cpu.model, " with Radeon");
+                if (p) *p = '\0';
+                p = strstr(g_cpu.model, " CPU @");
+                if (p) *p = '\0';
+                return;
+            }
+        }
+        line = strchr(line, '\n');
+        if (line) line++;
+    }
+    copy_str(g_cpu.model, sizeof(g_cpu.model), "CPU");
+}
+
+static char g_temp_path[PATH_BUF] = "";
+static char g_bat_cap_path[PATH_BUF] = "";
+static char g_bat_stat_path[PATH_BUF] = "";
+static char g_bat_pwr_path[PATH_BUF] = "";
+static char g_bat_cur_path[PATH_BUF] = "";
+static char g_bat_volt_path[PATH_BUF] = "";
+static bool g_paths_cached = false;
+
+static void cache_sysfs_paths(void) {
+    if (g_paths_cached) return;
+    g_paths_cached = true;
+    DIR *d = opendir("/sys/class/hwmon");
+    if (d) {
+        struct dirent *de;
+        char fallback[PATH_BUF] = "";
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            char path[PATH_BUF], name[64];
+            snprintf(path, sizeof(path), "/sys/class/hwmon/%.200s/name", de->d_name);
+            if (read_file_fast(path, name, sizeof(name)) <= 0) continue;
+            char *nl = strchr(name, '\n');
+            if (nl) *nl = '\0';
+            bool is_cpu = (strcmp(name, "coretemp") == 0 ||
+                           strcmp(name, "k10temp") == 0 ||
+                           strcmp(name, "zenpower") == 0 ||
+                           strcmp(name, "cpu_thermal") == 0);
+            snprintf(path, sizeof(path), "/sys/class/hwmon/%.200s/temp1_input", de->d_name);
+            uint64_t mv = 0;
+            if (read_uint64_file(path, &mv) && mv > 0 && mv < 150000) {
+                if (is_cpu) { copy_str(g_temp_path, sizeof(g_temp_path), path); break; }
+                if (!fallback[0]) copy_str(fallback, sizeof(fallback), path);
+            }
+        }
+        closedir(d);
+        if (!g_temp_path[0] && fallback[0]) copy_str(g_temp_path, sizeof(g_temp_path), fallback);
+    }
+    if (!g_temp_path[0]) {
+        uint64_t mv = 0;
+        if (read_uint64_file("/sys/class/thermal/thermal_zone0/temp", &mv) && mv > 0 && mv < 150000)
+            copy_str(g_temp_path, sizeof(g_temp_path), "/sys/class/thermal/thermal_zone0/temp");
+    }
+    d = opendir("/sys/class/power_supply");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strncmp(de->d_name, "BAT", 3) != 0) continue;
+            snprintf(g_bat_cap_path, sizeof(g_bat_cap_path), "/sys/class/power_supply/%.200s/capacity", de->d_name);
+            snprintf(g_bat_stat_path, sizeof(g_bat_stat_path), "/sys/class/power_supply/%.200s/status", de->d_name);
+            snprintf(g_bat_pwr_path, sizeof(g_bat_pwr_path), "/sys/class/power_supply/%.200s/power_now", de->d_name);
+            snprintf(g_bat_cur_path, sizeof(g_bat_cur_path), "/sys/class/power_supply/%.200s/current_now", de->d_name);
+            snprintf(g_bat_volt_path, sizeof(g_bat_volt_path), "/sys/class/power_supply/%.200s/voltage_now", de->d_name);
+            break;
+        }
+        closedir(d);
+    }
+}
+
+static void read_cpu_temp_and_power(double dt) {
+    cache_sysfs_paths();
+    g_cpu.has_temp = false;
+    if (g_temp_path[0]) {
+        uint64_t mv = 0;
+        if (read_uint64_file(g_temp_path, &mv) && mv > 0 && mv < 150000) {
+            g_cpu.temp_c = (double)mv / 1000.0;
+            g_cpu.has_temp = true;
+        }
+    }
+    uint64_t ej = 0;
+    if ((read_uint64_file("/sys/class/powercap/intel-rapl:0/energy_uj", &ej) ||
+         read_uint64_file("/sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj", &ej)) && ej > 0) {
+        if (g_cpu.prev_energy_uj > 0 && dt > 0.05 && ej >= g_cpu.prev_energy_uj) {
+            g_cpu.power_w = ((double)(ej - g_cpu.prev_energy_uj) / 1e6) / dt;
+            g_cpu.has_power = true;
+        }
+        g_cpu.prev_energy_uj = ej;
+    }
+}
+
+static void read_battery(void) {
+    cache_sysfs_paths();
+    g_cpu.has_bat = false;
+    if (!g_bat_cap_path[0]) return;
+    uint64_t cap = 0;
+    if (!read_uint64_file(g_bat_cap_path, &cap)) return;
+    g_cpu.bat_pct = (int)(cap > 100 ? 100 : cap);
+    g_cpu.has_bat = true;
+    char buf[64];
+    if (read_file_fast(g_bat_stat_path, buf, sizeof(buf)) > 0) {
+        char *nl = strchr(buf, '\n');
+        if (nl) *nl = '\0';
+        copy_str(g_cpu.bat_status, sizeof(g_cpu.bat_status), buf);
+    }
+    uint64_t pw = 0;
+    if (read_uint64_file(g_bat_pwr_path, &pw)) {
+        g_cpu.bat_watts = (double)pw / 1e6;
+    } else {
+        uint64_t cur = 0, volt = 0;
+        bool hc = read_uint64_file(g_bat_cur_path, &cur);
+        bool hv = read_uint64_file(g_bat_volt_path, &volt);
+        if (hc && hv) g_cpu.bat_watts = ((double)cur * (double)volt) / 1e12;
+    }
+}
+
+static void collect_cpu(double dt) {
+    if (read_file_fast("/proc/stat", g_scratch, SCRATCH_SZ) <= 0) return;
+
+    int cores = 0;
+    char *line = g_scratch;
+    while (line && strncmp(line, "cpu", 3) == 0) {
+        int idx = -1;
+        if (line[3] == ' ') idx = 0;
+        else if (isdigit((unsigned char)line[3])) {
+            idx = atoi(line + 3) + 1;
+            if (idx > cores) cores = idx;
+        }
+        if (idx >= 0 && idx <= MAX_CORES) {
+            core_stat_t cs = {0};
+            char *p = strchr(line, ' ');
+            if (p) {
+                sscanf(p, " %lu %lu %lu %lu %lu %lu %lu %lu",
+                       &cs.user, &cs.nice, &cs.sys, &cs.idle,
+                       &cs.iowait, &cs.irq, &cs.softirq, &cs.steal);
+                uint64_t prev_idle = g_cpu.prev[idx].idle + g_cpu.prev[idx].iowait;
+                uint64_t cur_idle  = cs.idle + cs.iowait;
+                uint64_t prev_tot  = g_cpu.prev[idx].user + g_cpu.prev[idx].nice +
+                                     g_cpu.prev[idx].sys  + g_cpu.prev[idx].idle +
+                                     g_cpu.prev[idx].iowait + g_cpu.prev[idx].irq +
+                                     g_cpu.prev[idx].softirq + g_cpu.prev[idx].steal;
+                uint64_t cur_tot   = cs.user + cs.nice + cs.sys + cs.idle +
+                                     cs.iowait + cs.irq + cs.softirq + cs.steal;
+                uint64_t dtot = cur_tot - prev_tot;
+                uint64_t didle = cur_idle - prev_idle;
+                if (idx == 0) {
+                    g_prev_total_ticks = prev_tot;
+                    g_cur_total_ticks = cur_tot;
+                }
+                if (dtot > 0 && prev_tot > 0)
+                    cs.usage = 100.0 * (double)(dtot - (didle <= dtot ? didle : dtot)) / (double)dtot;
+                else
+                    cs.usage = 0.0;
+                g_cpu.prev[idx] = g_cpu.cur[idx];
+                g_cpu.cur[idx] = cs;
+            }
+        }
+        line = strchr(line, '\n');
+        if (line) line++;
+    }
+    if (cores > MAX_CORES) cores = MAX_CORES;
+    g_cpu.num_cores = cores;
+    g_cpu.total_usage = g_cpu.cur[0].usage;
+    hist_push(&g_cpu.hist_total, (float)g_cpu.total_usage);
+
+    uint64_t khz = 0;
+    if (read_uint64_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", &khz) && khz > 0) {
+        g_cpu.freq_ghz = (double)khz / 1e6;
+    } else if (read_file_fast("/proc/cpuinfo", g_scratch, SCRATCH_SZ) > 0) {
+        char *p = strstr(g_scratch, "cpu MHz");
+        if (p) {
+            p = strchr(p, ':');
+            if (p) g_cpu.freq_ghz = atof(p + 1) / 1000.0;
+        }
+    }
+    if (read_file_fast("/proc/loadavg", g_scratch, 128) > 0)
+        sscanf(g_scratch, "%lf %lf %lf", &g_cpu.load1, &g_cpu.load5, &g_cpu.load15);
+    if (read_file_fast("/proc/uptime", g_scratch, 64) > 0)
+        g_cpu.uptime_sec = atof(g_scratch);
+    read_cpu_temp_and_power(dt);
+    read_battery();
+}
+
+static void collect_nvidia_smi(void) {
+    if (!g_use_nvml) return;
+    FILE *fp = popen("nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,clocks.gr,clocks.mem,pstate,utilization.encoder,utilization.decoder --format=csv,noheader,nounits 2>/dev/null", "r");
+    if (!fp) return;
+    char line[256];
+    int n_idx = 0;
+    while (fgets(line, sizeof(line), fp) && n_idx < MAX_GPUS) {
+        char name[96] = "", pstate[16] = "";
+        double util = 0, mem_used_m = 0, mem_tot_m = 0, temp = 0, pwr = 0, enc = 0, dec = 0;
+        unsigned int clk = 0, mclk = 0;
+        int parsed = sscanf(line, " %95[^,], %lf, %lf, %lf, %lf, %lf, %u, %u, %15[^,], %lf, %lf",
+                            name, &util, &mem_used_m, &mem_tot_m, &temp, &pwr,
+                            &clk, &mclk, pstate, &enc, &dec);
+        if (parsed >= 6) {
+            int slot = -1, seen = 0;
+            for (int i = 0; i < g_gpu_count; i++) {
+                if (g_gpus[i].is_nvidia) {
+                    if (seen == n_idx) { slot = i; break; }
+                    seen++;
+                }
+            }
+            if (slot < 0 && g_gpu_count < MAX_GPUS) {
+                slot = g_gpu_count++;
+                memset(&g_gpus[slot], 0, sizeof(gpu_info_t));
+            }
+            if (slot >= 0) {
+                gpu_info_t *g = &g_gpus[slot];
+                g->present = true;
+                g->is_nvidia = true;
+                const char *np = name;
+                if (strncmp(np, "NVIDIA ", 7) == 0) np += 7;
+                copy_str(g->name, sizeof(g->name), np);
+                g->util_pct = util;
+                g->vram_used = (uint64_t)(mem_used_m * 1024.0 * 1024.0);
+                g->vram_total = (uint64_t)(mem_tot_m * 1024.0 * 1024.0);
+                g->mem_util_pct = g->vram_total > 0 ? 100.0 * (double)g->vram_used / (double)g->vram_total : 0.0;
+                g->temp_c = temp;
+                g->power_w = pwr;
+                g->clk_mhz = clk;
+                g->mem_clk_mhz = mclk;
+                if (pstate[0] == 'P' && isdigit((unsigned char)pstate[1])) g->pstate = atoi(pstate + 1);
+                g->enc_pct = enc;
+                g->dec_pct = dec;
+                hist_push(&g->hist_util, (float)g->util_pct);
+            }
+            n_idx++;
+        }
+    }
+    pclose(fp);
+}
+
+static void gpu_init(void) {
+    g_gpu_count = 0;
+    DIR *d = opendir("/sys/class/drm");
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && g_gpu_count < MAX_GPUS) {
+        if (strncmp(de->d_name, "card", 4) != 0) continue;
+        if (strchr(de->d_name, '-') != NULL) continue;
+        char base[PATH_BUF], vendor_s[32], vpath[PATH_BUF];
+        snprintf(base, sizeof(base), "/sys/class/drm/%.200s/device", de->d_name);
+        snprintf(vpath, sizeof(vpath), "%.500s/vendor", base);
+        if (read_file_fast(vpath, vendor_s, sizeof(vendor_s)) <= 0) continue;
+        bool is_nv = (strncmp(vendor_s, "0x10de", 6) == 0);
+        if (is_nv && g_use_nvml) continue;
+        gpu_info_t *g = &g_gpus[g_gpu_count];
+        memset(g, 0, sizeof(*g));
+        copy_str(g->drm_path, sizeof(g->drm_path), base);
+        if (strncmp(vendor_s, "0x1002", 6) == 0)
+            snprintf(g->name, sizeof(g->name), "AMD GPU (%.48s)", de->d_name);
+        else if (strncmp(vendor_s, "0x8086", 6) == 0)
+            snprintf(g->name, sizeof(g->name), "Intel GPU (%.48s)", de->d_name);
+        else if (is_nv)
+            snprintf(g->name, sizeof(g->name), "NVIDIA GPU (%.48s)", de->d_name);
+        else continue;
+        char hdir[PATH_BUF];
+        snprintf(hdir, sizeof(hdir), "%.490s/hwmon", base);
+        DIR *hd = opendir(hdir);
+        if (hd) {
+            struct dirent *he;
+            while ((he = readdir(hd)) != NULL) {
+                if (strncmp(he->d_name, "hwmon", 5) == 0) {
+                    snprintf(g->hwmon_path, sizeof(g->hwmon_path), "%.255s/%.250s", hdir, he->d_name);
+                    break;
+                }
+            }
+            closedir(hd);
+        }
+        g->present = true;
+        g->is_nvidia = false;
+        g_gpu_count++;
+    }
+    closedir(d);
+    if (g_gpu_count == 0 && !g_use_nvml) g_show_gpu = false;
+}
+
+static void collect_gpus(void) {
+    for (int i = 0; i < g_gpu_count; i++) {
+        gpu_info_t *g = &g_gpus[i];
+        if (!g->present || g->is_nvidia) continue;
+        if (g->drm_path[0]) {
+            char p[PATH_BUF];
+            uint64_t v = 0;
+            snprintf(p, sizeof(p), "%.480s/gpu_busy_percent", g->drm_path);
+            if (read_uint64_file(p, &v)) g->util_pct = (double)v;
+            snprintf(p, sizeof(p), "%.480s/mem_info_vram_total", g->drm_path);
+            if (read_uint64_file(p, &v)) g->vram_total = v;
+            snprintf(p, sizeof(p), "%.480s/mem_info_vram_used", g->drm_path);
+            if (read_uint64_file(p, &v)) g->vram_used = v;
+            if (g->vram_total > 0) g->mem_util_pct = 100.0 * (double)g->vram_used / (double)g->vram_total;
+            if (g->hwmon_path[0]) {
+                snprintf(p, sizeof(p), "%.480s/temp1_input", g->hwmon_path);
+                if (read_uint64_file(p, &v)) g->temp_c = (double)v / 1000.0;
+                snprintf(p, sizeof(p), "%.480s/power1_average", g->hwmon_path);
+                if (read_uint64_file(p, &v)) g->power_w = (double)v / 1e6;
+                snprintf(p, sizeof(p), "%.480s/freq1_input", g->hwmon_path);
+                if (read_uint64_file(p, &v)) g->clk_mhz = (uint32_t)(v / 1000000ULL);
+            }
+        }
+        hist_push(&g->hist_util, (float)g->util_pct);
+    }
+    collect_nvidia_smi();
+}
+
+static void collect_mem(void) {
+    if (read_file_fast("/proc/meminfo", g_scratch, 8192) <= 0) return;
+    char *line = g_scratch;
+    while (line) {
+        uint64_t v = 0;
+        if (sscanf(line, "MemTotal: %lu", &v) == 1) g_mem.total_kb = v;
+        else if (sscanf(line, "MemFree: %lu", &v) == 1) g_mem.free_kb = v;
+        else if (sscanf(line, "MemAvailable: %lu", &v) == 1) g_mem.avail_kb = v;
+        else if (sscanf(line, "Buffers: %lu", &v) == 1) g_mem.buffers_kb = v;
+        else if (sscanf(line, "Cached: %lu", &v) == 1) g_mem.cached_kb = v;
+        else if (sscanf(line, "SReclaimable: %lu", &v) == 1) g_mem.sreclaim_kb = v;
+        else if (sscanf(line, "SwapTotal: %lu", &v) == 1) g_mem.swap_total_kb = v;
+        else if (sscanf(line, "SwapFree: %lu", &v) == 1) g_mem.swap_free_kb = v;
+        line = strchr(line, '\n');
+        if (line) line++;
+    }
+    if (g_mem.total_kb > 0) {
+        uint64_t used = g_mem.total_kb > g_mem.avail_kb ? g_mem.total_kb - g_mem.avail_kb : 0;
+        uint64_t cached = g_mem.cached_kb + g_mem.buffers_kb + g_mem.sreclaim_kb;
+        g_mem.used_pct   = 100.0 * (double)used / (double)g_mem.total_kb;
+        g_mem.avail_pct  = 100.0 * (double)g_mem.avail_kb / (double)g_mem.total_kb;
+        g_mem.cached_pct = 100.0 * (double)cached / (double)g_mem.total_kb;
+        g_mem.free_pct   = 100.0 * (double)g_mem.free_kb / (double)g_mem.total_kb;
+        if (g_mem.cached_pct > 100.0) g_mem.cached_pct = 100.0;
+    }
+    if (g_mem.swap_total_kb > 0)
+        g_mem.swap_pct = 100.0 * (double)(g_mem.swap_total_kb - g_mem.swap_free_kb) / (double)g_mem.swap_total_kb;
+    else
+        g_mem.swap_pct = 0.0;
+    hist_push(&g_mem.hist_used, (float)g_mem.used_pct);
+    hist_push(&g_mem.hist_avail, (float)g_mem.avail_pct);
+    hist_push(&g_mem.hist_cached, (float)g_mem.cached_pct);
+    hist_push(&g_mem.hist_free, (float)g_mem.free_pct);
+}
+
+static bool is_pseudo_fs(const char *fstype) {
+    static const char *skip[] = {
+        "proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "securityfs", "cgroup",
+        "cgroup2", "pstore", "bpf", "autofs", "debugfs", "tracefs", "mqueue",
+        "hugetlbfs", "fusectl", "configfs", "ramfs", "nsfs", "squashfs",
+        "rpc_pipefs", "binfmt_misc", "efivarfs", "overlay", NULL
+    };
+    for (int i = 0; skip[i]; i++) {
+        if (strcmp(fstype, skip[i]) == 0) return true;
+    }
+    return false;
+}
+
+static void collect_disks(void) {
+    double now = now_sec();
+    double dt = g_last_disk_ts > 0.0 ? (now - g_last_disk_ts) : 1.0;
+    if (dt < 0.05) dt = 0.05;
+    g_last_disk_ts = now;
+
+    disk_info_t old_disks[MAX_DISKS];
+    int old_cnt = g_disk_count;
+    memcpy(old_disks, g_disks, sizeof(old_disks));
+
+    if (read_file_fast("/proc/mounts", g_scratch, SCRATCH_SZ) <= 0) return;
+
+    int cnt = 0;
+    char *line = g_scratch;
+    while (line && cnt < MAX_DISKS) {
+        char dev[64], mnt[64], fstype[32];
+        if (sscanf(line, "%63s %63s %31s", dev, mnt, fstype) == 3) {
+            if (!is_pseudo_fs(fstype) && strncmp(dev, "/dev/", 5) == 0) {
+                bool dup = false;
+                for (int i = 0; i < cnt; i++) {
+                    if (strcmp(g_disks[i].mount, mnt) == 0) { dup = true; break; }
+                }
+                struct statvfs sv;
+                if (!dup && statvfs(mnt, &sv) == 0 && sv.f_blocks > 0) {
+                    disk_info_t *d = &g_disks[cnt];
+                    memset(d, 0, sizeof(*d));
+                    copy_str(d->mount, sizeof(d->mount), mnt);
+                    copy_str(d->dev, sizeof(d->dev), dev);
+                    const char *base = strrchr(dev, '/');
+                    copy_str(d->dev_base, sizeof(d->dev_base), base ? base + 1 : dev);
+                    if (strcmp(mnt, "/") == 0) copy_str(d->label, sizeof(d->label), "root");
+                    else {
+                        const char *sl = strrchr(mnt, '/');
+                        copy_str(d->label, sizeof(d->label), (sl && sl[1]) ? sl + 1 : mnt);
+                    }
+                    d->total_b = (uint64_t)sv.f_blocks * (uint64_t)sv.f_frsize;
+                    d->free_b  = (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
+                    uint64_t raw_free = (uint64_t)sv.f_bfree * (uint64_t)sv.f_frsize;
+                    d->used_b  = d->total_b > raw_free ? d->total_b - raw_free : 0;
+                    d->used_pct = d->total_b > 0 ? 100.0 * (double)d->used_b / (double)d->total_b : 0.0;
+                    for (int k = 0; k < old_cnt; k++) {
+                        if (strcmp(old_disks[k].mount, d->mount) == 0) {
+                            d->prev_io_ms = old_disks[k].prev_io_ms;
+                            d->prev_read_sec = old_disks[k].prev_read_sec;
+                            d->prev_write_sec = old_disks[k].prev_write_sec;
+                            d->seen_io = old_disks[k].seen_io;
+                            break;
+                        }
+                    }
+                    cnt++;
+                }
+            }
+        }
+        line = strchr(line, '\n');
+        if (line) line++;
+    }
+    g_disk_count = cnt;
+
+    if (read_file_fast("/proc/diskstats", g_scratch, SCRATCH_SZ) > 0) {
+        line = g_scratch;
+        while (line) {
+            unsigned int maj, min;
+            char name[32];
+            uint64_t r_comp, r_mrg, r_sec, r_ms, w_comp, w_mrg, w_sec, w_ms, in_prog, io_ms;
+            if (sscanf(line, " %u %u %31s %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu",
+                       &maj, &min, name, &r_comp, &r_mrg, &r_sec, &r_ms,
+                       &w_comp, &w_mrg, &w_sec, &w_ms, &in_prog, &io_ms) == 13) {
+                for (int i = 0; i < g_disk_count; i++) {
+                    if (strcmp(g_disks[i].dev_base, name) == 0) {
+                        disk_info_t *d = &g_disks[i];
+                        if (d->seen_io) {
+                            double dio = (double)(io_ms >= d->prev_io_ms ? io_ms - d->prev_io_ms : 0);
+                            d->io_pct = (dio / (dt * 1000.0)) * 100.0;
+                            if (d->io_pct > 100.0) d->io_pct = 100.0;
+                            d->read_bps = ((double)(r_sec >= d->prev_read_sec ? r_sec - d->prev_read_sec : 0) * 512.0) / dt;
+                            d->write_bps = ((double)(w_sec >= d->prev_write_sec ? w_sec - d->prev_write_sec : 0) * 512.0) / dt;
+                        }
+                        d->prev_io_ms = io_ms;
+                        d->prev_read_sec = r_sec;
+                        d->prev_write_sec = w_sec;
+                        d->seen_io = true;
+                    }
+                }
+            }
+            line = strchr(line, '\n');
+            if (line) line++;
+        }
+    }
+}
+
+static double g_last_ip_ts = -100.0;
+static void refresh_net_ips(void) {
+    double now = now_sec();
+    if (now - g_last_ip_ts < 10.0) return;
+    g_last_ip_ts = now;
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) != 0) return;
+    for (int i = 0; i < g_net_count; i++) g_nets[i].ip[0] = '\0';
+    for (struct ifaddrs *ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        for (int i = 0; i < g_net_count; i++) {
+            if (strcmp(g_nets[i].name, ifa->ifa_name) == 0) {
+                struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+                inet_ntop(AF_INET, &sin->sin_addr, g_nets[i].ip, sizeof(g_nets[i].ip));
+            }
+        }
+    }
+    freeifaddrs(ifaddr);
+}
+
+static void collect_net(double dt) {
+    if (read_file_fast("/proc/net/dev", g_scratch, 16384) <= 0) return;
+    if (dt < 0.05) dt = 0.05;
+    char *line = g_scratch;
+    int line_no = 0;
+    while (line) {
+        if (line_no++ >= 2) {
+            char *colon = strchr(line, ':');
+            if (colon) {
+                char name[32];
+                const char *ns = line;
+                while (*ns == ' ' || *ns == '\t') ns++;
+                size_t nlen = (size_t)(colon - ns);
+                if (nlen > 0 && nlen < sizeof(name)) {
+                    memcpy(name, ns, nlen);
+                    name[nlen] = '\0';
+                    if (strcmp(name, "lo") != 0) {
+                        uint64_t rx = 0, tx = 0, d1, d2, d3, d4, d5, d6, d7;
+                        if (sscanf(colon + 1, " %lu %lu %lu %lu %lu %lu %lu %lu %lu",
+                                   &rx, &d1, &d2, &d3, &d4, &d5, &d6, &d7, &tx) == 9) {
+                            int idx = -1;
+                            for (int i = 0; i < g_net_count; i++) {
+                                if (strcmp(g_nets[i].name, name) == 0) { idx = i; break; }
+                            }
+                            if (idx < 0 && g_net_count < MAX_NET_IFACES) {
+                                idx = g_net_count++;
+                                memset(&g_nets[idx], 0, sizeof(net_iface_t));
+                                copy_str(g_nets[idx].name, sizeof(g_nets[idx].name), name);
+                            }
+                            if (idx >= 0) {
+                                net_iface_t *ni = &g_nets[idx];
+                                if (ni->valid) {
+                                    uint64_t drx = rx >= ni->prev_rx ? rx - ni->prev_rx : 0;
+                                    uint64_t dtx = tx >= ni->prev_tx ? tx - ni->prev_tx : 0;
+                                    ni->rx_bps = (double)drx / dt;
+                                    ni->tx_bps = (double)dtx / dt;
+                                    if (ni->rx_bps > ni->rx_top) ni->rx_top = ni->rx_bps;
+                                    if (ni->tx_bps > ni->tx_top) ni->tx_top = ni->tx_bps;
+                                }
+                                ni->prev_rx = rx;
+                                ni->prev_tx = tx;
+                                ni->rx_bytes = rx;
+                                ni->tx_bytes = tx;
+                                ni->valid = true;
+                                hist_push(&ni->hist_rx, (float)ni->rx_bps);
+                                hist_push(&ni->hist_tx, (float)ni->tx_bps);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        line = strchr(line, '\n');
+        if (line) line++;
+    }
+    if (!g_net_user_picked && g_net_count > 0) {
+        int best = 0;
+        uint64_t best_tot = 0;
+        for (int i = 0; i < g_net_count; i++) {
+            uint64_t tot = g_nets[i].rx_bytes + g_nets[i].tx_bytes;
+            if (tot > best_tot) { best_tot = tot; best = i; }
+        }
+        g_net_sel = best;
+    }
+    if (g_net_sel >= g_net_count) g_net_sel = 0;
+    refresh_net_ips();
+}
+
+static uint64_t lookup_prev_ticks(pid_t pid) {
+    int lo = 0, hi = g_proc_prev_count - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        if (g_proc_prev[mid].pid == pid) return g_proc_prev[mid].ticks;
+        if (g_proc_prev[mid].pid < pid) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return 0;
+}
+
+static int cmp_proc_prev(const void *a, const void *b) {
+    const proc_prev_t *pa = (const proc_prev_t *)a;
+    const proc_prev_t *pb = (const proc_prev_t *)b;
+    return (pa->pid > pb->pid) - (pa->pid < pb->pid);
+}
+
+static void collect_procs(void) {
+    if (g_proc_paused) return;
+    DIR *d = opendir("/proc");
+    if (!d) return;
+    int dfd = dirfd(d);
+
+    uint64_t dt_total = (g_cur_total_ticks > g_prev_total_ticks)
+                        ? (g_cur_total_ticks - g_prev_total_ticks) : 1;
+    double ncpu = g_cpu.num_cores > 0 ? (double)g_cpu.num_cores : 1.0;
+
+    int count = 0;
+    struct dirent *de;
+    char buf[2048], path[PATH_BUF];
+
+    while ((de = readdir(d)) != NULL) {
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        pid_t pid = (pid_t)atoi(de->d_name);
+        if (pid <= 0) continue;
+
+        ensure_proc_cap(count + 1);
+        snprintf(path, sizeof(path), "%.255s/stat", de->d_name);
+        int fd = openat(dfd, path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) continue;
+        buf[n] = '\0';
+
+        proc_entry_t *pe = &g_procs[count];
+        memset(pe, 0, sizeof(*pe));
+        pe->pid = pid;
+
+        char *lp = strchr(buf, '(');
+        char *rp = strrchr(buf, ')');
+        if (!lp || !rp || rp <= lp) continue;
+        size_t clen = (size_t)(rp - lp - 1);
+        if (clen >= sizeof(pe->comm)) clen = sizeof(pe->comm) - 1;
+        memcpy(pe->comm, lp + 1, clen);
+        pe->comm[clen] = '\0';
+
+        char *p = rp + 2;
+        if (*p == '\0') continue;
+        pe->state = *p;
+        int field = 3;
+        while (*p) {
+            char *next = p;
+            if (field == 4) pe->ppid = (pid_t)strtol(p, &next, 10);
+            else if (field == 14) pe->utime = strtoull(p, &next, 10);
+            else if (field == 15) pe->stime = strtoull(p, &next, 10);
+            else if (field == 19) pe->nice_val = (int)strtol(p, &next, 10);
+            else if (field == 20) pe->threads = (int)strtol(p, &next, 10);
+            else if (field == 23) pe->vsize_b = strtoull(p, &next, 10);
+            else if (field == 24) { pe->rss_pages = strtoull(p, &next, 10); break; }
+            if (next == p) {
+                while (*p && *p != ' ') p++;
+            } else {
+                p = next;
+            }
+            while (*p == ' ') p++;
+            field++;
+        }
+
+        pe->mem_b = pe->rss_pages * (uint64_t)g_page_size;
+        uint64_t cur_ticks = pe->utime + pe->stime;
+        uint64_t prev_ticks = lookup_prev_ticks(pid);
+        if (prev_ticks > 0 && cur_ticks >= prev_ticks && dt_total > 0) {
+            double pct = 100.0 * (double)(cur_ticks - prev_ticks) / (double)dt_total;
+            pe->cpu_pct = g_per_core ? pct : pct * ncpu;
+        }
+
+        struct stat st;
+        if (fstatat(dfd, de->d_name, &st, 0) == 0) {
+            pe->uid = st.st_uid;
+            copy_str(pe->user, sizeof(pe->user), lookup_uid(st.st_uid));
+        }
+
+        snprintf(path, sizeof(path), "%.255s/cmdline", de->d_name);
+        fd = openat(dfd, path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            ssize_t cn = read(fd, pe->cmd, sizeof(pe->cmd) - 1);
+            close(fd);
+            if (cn > 0) {
+                for (ssize_t i = 0; i < cn - 1; i++) {
+                    if (pe->cmd[i] == '\0') pe->cmd[i] = ' ';
+                }
+                pe->cmd[cn] = '\0';
+            }
+        }
+        if (!pe->cmd[0]) copy_str(pe->cmd, sizeof(pe->cmd), pe->comm);
+        count++;
+    }
+    closedir(d);
+
+    g_proc_count = count;
+    g_proc_prev_count = count;
+    for (int i = 0; i < count; i++) {
+        g_proc_prev[i].pid = g_procs[i].pid;
+        g_proc_prev[i].ticks = g_procs[i].utime + g_procs[i].stime;
+    }
+    if (count > 1)
+        qsort(g_proc_prev, (size_t)g_proc_prev_count, sizeof(proc_prev_t), cmp_proc_prev);
+}
+
+static int cmp_proc_ptr(const void *a, const void *b) {
+    const proc_entry_t *pa = *(const proc_entry_t *const *)a;
+    const proc_entry_t *pb = *(const proc_entry_t *const *)b;
+    int r = 0;
+    switch (g_sort_mode) {
+        case SORT_CPU:
+            r = (pb->cpu_pct > pa->cpu_pct) - (pb->cpu_pct < pa->cpu_pct);
+            if (r == 0) r = (pb->mem_b > pa->mem_b) - (pb->mem_b < pa->mem_b);
+            break;
+        case SORT_MEM:
+            r = (pb->mem_b > pa->mem_b) - (pb->mem_b < pa->mem_b);
+            if (r == 0) r = (pb->cpu_pct > pa->cpu_pct) - (pb->cpu_pct < pa->cpu_pct);
+            break;
+        case SORT_PID:
+            r = (pa->pid > pb->pid) - (pa->pid < pb->pid);
+            break;
+        case SORT_NAME:
+            r = strcasecmp(pa->comm, pb->comm);
+            break;
+        case SORT_THREADS:
+            r = (pb->threads > pa->threads) - (pb->threads < pa->threads);
+            break;
+        case SORT_USER:
+            r = strcasecmp(pa->user, pb->user);
+            break;
+        default: break;
+    }
+    return g_sort_rev ? -r : r;
+}
+
+static void build_tree_recursive(pid_t ppid, int depth, int scnt, int *out_cnt) {
+    int last = -1;
+    for (int i = 0; i < scnt; i++) {
+        if (!g_tree_used[i] && g_tmp_view[i]->ppid == ppid) last = i;
+    }
+    for (int i = 0; i < scnt && *out_cnt < g_proc_cap; i++) {
+        if (g_tree_used[i] || g_tmp_view[i]->ppid != ppid) continue;
+        g_tree_used[i] = 1;
+        g_tmp_view[i]->depth = depth;
+        g_tmp_view[i]->tree_last = (i == last);
+        g_view[(*out_cnt)++] = g_tmp_view[i];
+        if (depth < 10) build_tree_recursive(g_tmp_view[i]->pid, depth + 1, scnt, out_cnt);
+    }
+}
+
+static void rebuild_proc_view(void) {
+    if (g_proc_count == 0) {
+        g_view_count = 0;
+        g_sel_idx = 0;
+        return;
+    }
+    int n = 0;
+    for (int i = 0; i < g_proc_count; i++) {
+        proc_entry_t *pe = &g_procs[i];
+        pe->depth = 0;
+        if (g_filter[0]) {
+            char pbuf[16];
+            snprintf(pbuf, sizeof(pbuf), "%d", pe->pid);
+            if (!str_contains_ci(pe->comm, g_filter) &&
+                !str_contains_ci(pe->cmd, g_filter) &&
+                !str_contains_ci(pe->user, g_filter) &&
+                !str_contains_ci(pbuf, g_filter)) {
+                continue;
+            }
+        }
+        g_tmp_view[n++] = pe;
+    }
+    if (n > 1) qsort(g_tmp_view, (size_t)n, sizeof(proc_entry_t *), cmp_proc_ptr);
+
+    if (g_tree_mode && !g_filter[0]) {
+        memset(g_tree_used, 0, (size_t)n);
+        int out_cnt = 0;
+        for (int i = 0; i < n && out_cnt < g_proc_cap; i++) {
+            if (g_tree_used[i]) continue;
+            bool has_parent = false;
+            if (g_tmp_view[i]->ppid > 0) {
+                for (int j = 0; j < n; j++) {
+                    if (g_tmp_view[j]->pid == g_tmp_view[i]->ppid && j != i) {
+                        has_parent = true;
+                        break;
+                    }
+                }
+            }
+            if (!has_parent) {
+                g_tree_used[i] = 1;
+                g_tmp_view[i]->depth = 0;
+                g_tmp_view[i]->tree_last = true;
+                g_view[out_cnt++] = g_tmp_view[i];
+                build_tree_recursive(g_tmp_view[i]->pid, 1, n, &out_cnt);
+            }
+        }
+        g_view_count = out_cnt;
+    } else {
+        memcpy(g_view, g_tmp_view, (size_t)n * sizeof(proc_entry_t *));
+        g_view_count = n;
+    }
+
+    if (g_follow_pid && g_followed_pid > 0) {
+        for (int i = 0; i < g_view_count; i++) {
+            if (g_view[i]->pid == g_followed_pid) { g_sel_idx = i; break; }
+        }
+    }
+    if (g_sel_idx >= g_view_count) g_sel_idx = g_view_count > 0 ? g_view_count - 1 : 0;
+    if (g_sel_idx < 0) g_sel_idx = 0;
+}
+
+static void collect_all(double dt) {
+    collect_cpu(dt);
+    collect_gpus();
+    collect_mem();
+    collect_disks();
+    collect_net(dt);
+    collect_procs();
+    rebuild_proc_view();
+}
+
+static void draw_box(int y, int x, int w, int h, rgb_t border, const char *num, const char *title) {
+    if (w < 4 || h < 3) return;
+    ob_bg(C_BG);
+    for (int r = 0; r < h; r++) {
+        ob_move(y + r, x);
+        if (r == 0) {
+            ob_fg(border);
+            ob_str("╭");
+            int filled = 1;
+            if (title && title[0]) {
+                ob_str("─");
+                filled++;
+                int max_t = w - 4;
+                if (num && num[0] && max_t > 1) {
+                    ob_fg(C_TITLE);
+                    int nw = utf8_width(num);
+                    if (nw <= max_t) {
+                        ob_str(num);
+                        filled += nw;
+                        max_t -= nw;
+                    }
+                }
+                if (max_t > 0) {
+                    ob_fg(C_TITLE);
+                    int tw = utf8_width(title);
+                    if (tw > max_t) tw = max_t;
+                    ob_str_clip(title, tw);
+                    filled += tw;
+                }
+                ob_fg(border);
+            }
+            for (; filled < w - 1; filled++) ob_str("─");
+            ob_str("╮");
+        } else if (r == h - 1) {
+            ob_fg(border);
+            ob_str("╰");
+            for (int c = 1; c < w - 1; c++) ob_str("─");
+            ob_str("╯");
+        } else {
+            ob_fg(border);
+            ob_str("│");
+            for (int c = 1; c < w - 1; c++) ob_raw(" ", 1);
+            ob_str("│");
+        }
+    }
+}
+
+static void draw_bar(int y, int x, int w, double pct) {
+    if (w <= 0) return;
+    if (pct < 0.0) pct = 0.0;
+    if (pct > 100.0) pct = 100.0;
+    int filled = (int)((pct / 100.0) * (double)w + 0.5);
+    if (pct >= 0.5 && filled == 0) filled = 1;
+    if (filled > w) filled = w;
+    ob_move(y, x);
+    for (int i = 0; i < w; i++) {
+        if (i < filled) {
+            ob_fg(heat_color(100.0 * (double)(i + 1) / (double)w));
+            ob_str("█");
+        } else {
+            ob_fg(C_DARK_BAR);
+            ob_str("─");
+        }
+    }
+}
+
+static void draw_solid_bar(int y, int x, int w, double pct) {
+    if (w <= 0) return;
+    if (pct < 0.0) pct = 0.0;
+    if (pct > 100.0) pct = 100.0;
+    int filled = (int)((pct / 100.0) * (double)w + 0.5);
+    if (pct >= 0.5 && filled == 0) filled = 1;
+    if (filled > w) filled = w;
+    ob_move(y, x);
+    for (int i = 0; i < w; i++) {
+        if (i < filled) {
+            ob_fg(heat_color(100.0 * (double)(i + 1) / (double)w));
+            ob_str("█");
+        } else {
+            ob_fg(C_DARK_BAR);
+            ob_str("─");
+        }
+    }
+}
+
+static double hist_max_visible(const hist_t *h, int samples) {
+    double m = 0.0;
+    int lim = samples < h->count ? samples : h->count;
+    for (int i = 0; i < lim; i++) {
+        float v = hist_get_rev(h, i);
+        if ((double)v > m) m = (double)v;
+    }
+    return m;
+}
+
+static void draw_braille_graph(int y, int x, int w, int h,
+                               const hist_t *hist, double max_val,
+                               bool invert, bool use_heat, rgb_t fixed_col) {
+    (void)invert;
+    if (w <= 0 || h <= 0 || max_val <= 0.0) return;
+    int max_px = h * 8;
+    for (int r = 0; r < h; r++) {
+        ob_move(y + r, x);
+        double row_pct = 100.0 * (double)(h - r) / (double)h;
+        if (use_heat) ob_fg(heat_color(row_pct));
+        else ob_fg(fixed_col);
+        int row_bot = (h - 1 - r) * 8;
+        for (int c = 0; c < w; c++) {
+            int idx = w - 1 - c;
+            float v = hist_get_rev(hist, idx);
+            int p = (v > 0.0f) ? (int)((v / max_val) * (double)max_px + 0.5) : 0;
+            if (v > 0.0f && p == 0) p = 1;
+            if (p > max_px) p = max_px;
+            int lv = p - row_bot;
+            if (lv < 0) lv = 0;
+            if (lv > 8) lv = 8;
+            ob_block_v(lv);
+        }
+    }
+}
+
+static int draw_badge_hk(int y, int x, int max_x, const char *label, int hk_idx, bool active) {
+    int w = utf8_width(label) + 2;
+    if (x + w > max_x) return 0;
+    ob_move(y, x);
+    ob_fg(C_BORDER); ob_str("┐");
+    const unsigned char *p = (const unsigned char *)label;
+    int idx = 0;
+    while (*p) {
+        size_t clen = 1;
+        if ((*p & 0xE0u) == 0xC0u) clen = 2;
+        else if ((*p & 0xF0u) == 0xE0u) clen = 3;
+        else if ((*p & 0xF8u) == 0xF0u) clen = 4;
+        if (idx == hk_idx) {
+            ob_raw("\x1b[1;4m", 6);
+            ob_fg(C_WARN);
+            ob_raw((const char *)p, clen);
+            ob_raw("\x1b[22;24m", 8);
+        } else {
+            ob_fg(active ? C_TITLE : C_DIM);
+            ob_raw((const char *)p, clen);
+        }
+        p += clen;
+        idx++;
+    }
+    ob_fg(C_BORDER); ob_str("┌");
+    return w;
+}
+
+static int draw_badge(int y, int x, int max_x, const char *label, bool active) {
+    return draw_badge_hk(y, x, max_x, label, -1, active);
+}
+
+static void draw_hrule_label(int y, int x, int w, const char *label, rgb_t lc, rgb_t tc) {
+    if (w < 2) return;
+    int lw = utf8_width(label);
+    int left = (w - lw) / 2;
+    if (left < 0) left = 0;
+    ob_move(y, x);
+    ob_fg(lc);
+    for (int i = 0; i < left; i++) ob_str("─");
+    ob_fg(tc);
+    ob_str_clip(label, w - left);
+    ob_fg(lc);
+    for (int i = left + lw; i < w; i++) ob_str("─");
+}
+
+static void render_cpu_panel(int y, int x, int w, int h) {
+    draw_box(y, x, w, h, C_BORDER, "¹", "cpu");
+    if (w < 40 || h < 5) return;
+
+    int bx = x + 7;
+    int bw_lim = x + w / 2 - 5;
+    draw_badge_hk(y, bx, bw_lim, "menu", 0, g_mode == MODE_MENU);
+
+    time_t t = time(NULL);
+    struct tm *tm = localtime(&t);
+    char clk[16];
+    strftime(clk, sizeof(clk), "%H:%M:%S", tm);
+    ob_move(y, x + w / 2 - 4);
+    ob_fg(C_TEXT); ob_str(clk);
+
+    char rbuf[40];
+    int rl = snprintf(rbuf, sizeof(rbuf), "- %dms +", g_interval_ms);
+    int rx = x + w - 2 - rl;
+    if (rx > x + w / 2 + 5) {
+        ob_move(y, rx);
+        ob_fg(C_DIM); ob_str("- ");
+        ob_fg(C_TEXT); ob_fmt("%dms", g_interval_ms);
+        ob_fg(C_DIM); ob_str(" +");
+    }
+    if (g_cpu.has_bat && rx - 21 > x + w / 2 + 5) {
+        int batx = rx - 21;
+        ob_move(y, batx);
+        ob_fg(C_ACCENT); ob_str("BAT ");
+        ob_fg(C_TEXT); ob_fmt("%3d%% ", g_cpu.bat_pct);
+        draw_bar(y, batx + 9, 6, (double)g_cpu.bat_pct);
+        ob_move(y, batx + 16);
+        ob_fg(C_DIM); ob_fmt("%4.1fW", g_cpu.bat_watts);
+    }
+
+    int stats_w = w < 96 ? (w * 54) / 100 : (w * 52) / 100;
+    if (stats_w < 38) stats_w = 38;
+    if (stats_w > w - 16) stats_w = w - 16;
+    int graph_w = w - stats_w - 3;
+    int inner_h = h - 2;
+
+    if (graph_w > 6 && inner_h > 2) {
+        int gh = inner_h - 1;
+        double cmax = hist_max_visible(&g_cpu.hist_total, graph_w);
+        double cscale = cmax < 20.0 ? 25.0 : (cmax < 45.0 ? 50.0 : 100.0);
+        int top_h = gh / 2;
+        if (top_h < 2) top_h = gh;
+        draw_braille_graph(y + 1, x + 1, graph_w, top_h,
+                           &g_cpu.hist_total, cscale, false, true, C_CPU_LO);
+        int my = y + 1 + top_h;
+        if (my < y + h - 2) {
+            const char *ml = (g_gpu_count > 0 && graph_w >= 16) ? "cpu ─▲▼─ gpu" : "cpu";
+            draw_hrule_label(my, x + 1, graph_w, ml, C_BORDER, C_TEXT);
+            int bot_h = (y + h - 2) - (my + 1);
+            if (bot_h > 0 && g_gpu_count > 0) {
+                draw_braille_graph(my + 1, x + 1, graph_w, bot_h,
+                                   &g_gpus[0].hist_util, 100.0, false, false, C_PANEL_HI);
+            }
+        }
+        ob_move(y + 1, x + 1);
+        ob_fg(C_DIM);
+        ob_fmt("%.0f%%", cscale);
+
+        char up[32];
+        fmt_uptime(g_cpu.uptime_sec, up, sizeof(up));
+        ob_move(y + h - 2, x + 2);
+        ob_fg(C_DIM); ob_fmt("up %s", up);
+    }
+
+    int sx = x + graph_w + 2;
+    char freq_s[24];
+    int flen = snprintf(freq_s, sizeof(freq_s), "%.1f GHz", g_cpu.freq_ghz);
+    int max_model = stats_w - flen - 5;
+    char model_trim[64];
+    copy_str(model_trim, sizeof(model_trim), g_cpu.model);
+    if (max_model > 4 && (int)strlen(model_trim) > max_model) model_trim[max_model] = '\0';
+    draw_box(y + 1, sx, stats_w, inner_h, C_BORDER, "", model_trim);
+    ob_move(y + 1, sx + stats_w - flen - 2);
+    ob_fg(C_TEXT); ob_str(freq_s);
+
+    int ry = y + 2;
+    ob_move(ry, sx + 1);
+    ob_fg(C_TITLE); ob_str("CPU ");
+    char tail[40];
+    if (g_cpu.has_temp && g_cpu.has_power)
+        snprintf(tail, sizeof(tail), "%3.0f%% %3.0f°C %4.1fW",
+                            g_cpu.total_usage, g_cpu.temp_c, g_cpu.power_w);
+    else if (g_cpu.has_temp)
+        snprintf(tail, sizeof(tail), "%3.0f%% %3.0f°C",
+                            g_cpu.total_usage, g_cpu.temp_c);
+    else
+        snprintf(tail, sizeof(tail), "%3.0f%%", g_cpu.total_usage);
+    int tdisp = utf8_width(tail);
+    int bar_w = stats_w - 6 - tdisp;
+    if (bar_w > 2) draw_bar(ry, sx + 5, bar_w, g_cpu.total_usage);
+    ob_move(ry, sx + stats_w - tdisp - 1);
+    ob_fg(heat_color(g_cpu.total_usage)); ob_str_clip(tail, stats_w - 2);
+
+    bool has_gpu_row = (g_gpu_count > 0 && inner_h >= 6);
+    int avail_rows = inner_h - 4 - (has_gpu_row ? (g_gpu_count > 1 && inner_h >= 8 ? 2 : 1) : 0);
+    if (avail_rows < 1) avail_rows = 1;
+
+    int cols = 1;
+    if (g_cpu.num_cores > avail_rows) cols = 2;
+    if (g_cpu.num_cores > avail_rows * 2 && stats_w >= 44) cols = 3;
+    if (g_cpu.num_cores > avail_rows * 3 && stats_w >= 54) cols = 4;
+    int col_w = (stats_w - 2 - (cols - 1)) / cols;
+    int shown = 0;
+    for (int i = 0; i < g_cpu.num_cores && shown < avail_rows * cols; i++) {
+        int col = shown / avail_rows;
+        int row = shown % avail_rows;
+        int cx = sx + 1 + col * (col_w + 1);
+        int cy = ry + 1 + row;
+        if (col > 0) {
+            ob_move(cy, cx - 1);
+            ob_fg(C_BORDER); ob_str("│");
+        }
+        char lbl[8];
+        int lpad = snprintf(lbl, sizeof(lbl), "C%d", i);
+        ob_move(cy, cx);
+        ob_fg(C_DIM); ob_str(lbl);
+        if (lpad < 3) ob_raw(" ", 3 - lpad);
+        int lw = lpad > 3 ? lpad : 3;
+        double u = g_cpu.cur[i + 1].usage;
+        int cbw = col_w - lw - 5;
+        if (cbw > 1) draw_bar(cy, cx + lw, cbw, u);
+        ob_move(cy, cx + col_w - 4);
+        ob_fg(heat_color(u)); ob_fmt("%3.0f%%", u);
+        shown++;
+    }
+
+    int ly = y + h - 3 - (has_gpu_row ? (g_gpu_count > 1 && inner_h >= 8 ? 2 : 1) : 0);
+    if (ly > ry) {
+        char la[48];
+        int lal = snprintf(la, sizeof(la), "Load avg: %.2f %.2f %.2f", g_cpu.load1, g_cpu.load5, g_cpu.load15);
+        int lx = sx + stats_w - lal - 2;
+        if (lx > sx + 1) {
+            ob_move(ly, lx);
+            ob_fg(C_DIM); ob_str(la);
+        }
+    }
+
+    if (has_gpu_row) {
+        int show_g = g_gpu_count > 2 ? 2 : g_gpu_count;
+        for (int gi = 0; gi < show_g; gi++) {
+            int gy = y + h - 2 - (show_g - gi);
+            if (gy <= ry) continue;
+            gpu_info_t *g = &g_gpus[gi];
+            ob_move(gy, sx + 1);
+            ob_fg(C_PANEL_HI); ob_fmt("GPU%d", gi);
+            char v_used[16], v_tot[16], gt[64];
+            if (g->vram_total > 0) {
+                fmt_bytes_short(g->vram_used, v_used, sizeof(v_used));
+                fmt_bytes_short(g->vram_total, v_tot, sizeof(v_tot));
+                snprintf(gt, sizeof(gt), "%3.0f%% %s/%s %3.0f°C %4.1fW",
+                         g->util_pct, v_used, v_tot, g->temp_c, g->power_w);
+            } else if (g->temp_c > 0.0) {
+                snprintf(gt, sizeof(gt), "%3.0f%% %3.0f°C %4.1fW",
+                         g->util_pct, g->temp_c, g->power_w);
+            } else {
+                snprintf(gt, sizeof(gt), "use -g");
+            }
+            int gdisp = utf8_width(gt);
+            int gbw = stats_w - 7 - gdisp;
+            if (gbw > 2) draw_bar(gy, sx + 6, gbw, g->util_pct);
+            int gx = sx + stats_w - gdisp - 1;
+            if (gx > sx + 6) {
+                ob_move(gy, gx);
+                ob_fg(C_TEXT); ob_str_clip(gt, stats_w - 7);
+            }
+        }
+    }
+}
+
+static void render_single_gpu(int y, int x, int w, int h, int gi) {
+    gpu_info_t *g = &g_gpus[gi];
+    char title[16];
+    snprintf(title, sizeof(title), "gpu%d", gi);
+    draw_box(y, x, w, h, C_BORDER, gi == 0 ? "⁵" : "", title);
+    if (w < 36 || h < 5) return;
+
+    int stats_w = w < 96 ? (w * 60) / 100 : (w * 50) / 100;
+    if (stats_w < 30) stats_w = 30;
+    if (stats_w > w - 8) stats_w = w - 2;
+    int graph_w = w - stats_w - 3;
+    int inner_h = h - 2;
+
+    if (graph_w > 5) {
+        double gmax = hist_max_visible(&g->hist_util, graph_w);
+        double gscale = gmax < 20.0 ? 25.0 : (gmax < 45.0 ? 50.0 : 100.0);
+        draw_braille_graph(y + 1, x + 1, graph_w, inner_h,
+                           &g->hist_util, gscale, false, false, C_PANEL_HI);
+        ob_move(y + 1, x + 1);
+        ob_fg(C_DIM);
+        ob_fmt("%.0f%%", gscale);
+    }
+
+    int sx = (graph_w > 5) ? (x + graph_w + 2) : (x + 1);
+    char clk[20];
+    int clkl = snprintf(clk, sizeof(clk), "%u MHz", g->clk_mhz);
+    int max_name = stats_w - clkl - 5;
+    char gname[64];
+    copy_str(gname, sizeof(gname), g->name);
+    if (max_name > 4 && (int)strlen(gname) > max_name) gname[max_name] = '\0';
+    draw_box(y + 1, sx, stats_w, inner_h, C_BORDER, "", gname);
+    if (g->clk_mhz > 0) {
+        ob_move(y + 1, sx + stats_w - clkl - 2);
+        ob_fg(C_TEXT); ob_str(clk);
+    }
+
+    int step = (inner_h >= 6) ? 2 : 1;
+    int ry = y + 2;
+    bool nv_no_nvml = (!g->is_nvidia && strstr(g->name, "NVIDIA") != NULL && g->vram_total == 0 && g->temp_c <= 0.0);
+    if (nv_no_nvml) {
+        ob_move(ry, sx + 1);
+        ob_fg(C_WARN);
+        ob_str_clip("run tm -g for NVIDIA stats", stats_w - 2);
+    } else {
+        if (ry < y + h - 2) {
+            ob_move(ry, sx + 1); ob_fg(C_TITLE); ob_str("GPU ");
+            char t[32];
+            snprintf(t, sizeof(t), "%3.0f%% %3.0f°C", g->util_pct, g->temp_c);
+            int td = utf8_width(t);
+            int bw = stats_w - 7 - td;
+            if (bw > 2) draw_bar(ry, sx + 5, bw, g->util_pct);
+            ob_move(ry, sx + stats_w - td - 1);
+            ob_fg(C_TEXT); ob_str_clip(t, stats_w - 6);
+            ry += step;
+        }
+        if (ry < y + h - 2) {
+            ob_move(ry, sx + 1); ob_fg(C_DIM); ob_str("PWR ");
+            char t[32];
+            snprintf(t, sizeof(t), "%4.2fW P:%d", g->power_w, g->pstate);
+            int td = utf8_width(t);
+            int bw = stats_w - 7 - td;
+            if (bw > 2) draw_bar(ry, sx + 5, bw, g->power_w > 0 ? (g->power_w > 100.0 ? 100.0 : g->power_w) : 0);
+            ob_move(ry, sx + stats_w - td - 1);
+            ob_fg(C_TEXT); ob_str_clip(t, stats_w - 6);
+            ry += step;
+        }
+        if (ry < y + h - 2 && g->vram_total > 0) {
+            char vt[16], vu[16];
+            fmt_bytes_short(g->vram_total, vt, sizeof(vt));
+            fmt_bytes_short(g->vram_used, vu, sizeof(vu));
+            ob_move(ry, sx + 1);
+            ob_fg(C_DIM); ob_str("VRAM ");
+            char vr[32];
+            snprintf(vr, sizeof(vr), "%s/%s", vu, vt);
+            int vdw = utf8_width(vr);
+            int vbw = stats_w - 8 - vdw;
+            if (vbw > 2) draw_bar(ry, sx + 6, vbw, g->mem_util_pct);
+            ob_move(ry, sx + stats_w - vdw - 1);
+            ob_fg(C_TEXT); ob_str_clip(vr, stats_w - 7);
+        }
+    }
+}
+
+static void render_gpu_panel(int y, int x, int w, int h) {
+    if (g_gpu_count <= 0 || h < 5) return;
+    if (g_gpu_count == 1) {
+        render_single_gpu(y, x, w, h, 0);
+        return;
+    }
+    int n = g_gpu_count > 4 ? 4 : g_gpu_count;
+    if (w >= n * 44) {
+        int gw = w / n;
+        for (int i = 0; i < n; i++) {
+            int cw = (i == n - 1) ? (w - gw * (n - 1)) : gw;
+            render_single_gpu(y, x + i * gw, cw, h, i);
+        }
+    } else {
+        int gh = h / n;
+        if (gh < 5) gh = 5;
+        for (int i = 0; i < n && y + i * gh + 4 < y + h; i++) {
+            int ch = (i == n - 1) ? (h - gh * i) : gh;
+            render_single_gpu(y + i * gh, x, w, ch, i);
+        }
+    }
+}
+
+static void draw_mem_row(int y, int x, int w, const char *label,
+                         uint64_t kb, double pct, const hist_t *h) {
+    (void)h;
+    char vs[20];
+    fmt_bytes(kb * 1024ULL, vs, sizeof(vs), false);
+    int lw = (int)strlen(label);
+    int vw = (int)strlen(vs);
+    ob_move(y, x);
+    ob_fg(C_BORDER); ob_str("─");
+    ob_fg(C_TEXT); ob_str(label);
+    int dashes = w - lw - vw - 2;
+    ob_fg(C_BORDER);
+    for (int i = 0; i < dashes; i++) ob_str("─");
+    ob_fg(C_TEXT); ob_str_clip(vs, w - lw - 1);
+
+    int b_w = w - 5;
+    if (b_w > 2) draw_bar(y + 1, x, b_w, pct);
+    ob_move(y + 1, x + w - 4);
+    ob_fg(heat_color(pct)); ob_fmt("%3.0f%%", pct);
+}
+
+static void render_mem_and_disks(int y, int x, int w, int h) {
+    draw_box(y, x, w, h, C_BORDER, "²", "mem");
+    if (w < 20 || h < 6) return;
+
+    int disk_w = (w >= 36) ? (w * 54) / 100 : 0;
+    int mem_w = (disk_w > 0) ? (w - disk_w - 3) : (w - 2);
+    if (mem_w < 16 && disk_w > 0) {
+        mem_w = 16;
+        disk_w = w - mem_w - 3;
+        if (disk_w < 14) { disk_w = 0; mem_w = w - 2; }
+    }
+
+    char tot_s[20];
+    fmt_bytes(g_mem.total_kb * 1024ULL, tot_s, sizeof(tot_s), false);
+    ob_move(y + 1, x + 1);
+    ob_fg(C_TITLE); ob_str("Total:");
+    int tx = x + 1 + mem_w - (int)strlen(tot_s);
+    if (tx > x + 7) {
+        ob_move(y + 1, tx);
+        ob_fg(C_ACCENT); ob_str(tot_s);
+    }
+
+    uint64_t used_kb = g_mem.total_kb > g_mem.avail_kb ? g_mem.total_kb - g_mem.avail_kb : 0;
+    uint64_t cached_kb = g_mem.cached_kb + g_mem.buffers_kb + g_mem.sreclaim_kb;
+
+    int ry = y + 2;
+    if (ry + 1 < y + h - 1) { draw_mem_row(ry, x + 1, mem_w, "Used", used_kb, g_mem.used_pct, &g_mem.hist_used); ry += 2; }
+    if (ry + 1 < y + h - 1) { draw_mem_row(ry, x + 1, mem_w, "Avail", g_mem.avail_kb, g_mem.avail_pct, &g_mem.hist_avail); ry += 2; }
+    if (ry + 1 < y + h - 1) { draw_mem_row(ry, x + 1, mem_w, "Cache", cached_kb, g_mem.cached_pct, &g_mem.hist_cached); ry += 2; }
+    if (ry + 1 < y + h - 1) { draw_mem_row(ry, x + 1, mem_w, "Free", g_mem.free_kb, g_mem.free_pct, &g_mem.hist_free); ry += 2; }
+    if (ry + 1 < y + h - 1 && g_mem.swap_total_kb > 0) {
+        uint64_t sw_used = g_mem.swap_total_kb > g_mem.swap_free_kb ? g_mem.swap_total_kb - g_mem.swap_free_kb : 0;
+        draw_mem_row(ry, x + 1, mem_w, "Swap", sw_used, g_mem.swap_pct, &g_mem.hist_used);
+    }
+
+    if (disk_w >= 14) {
+        int dx = x + mem_w + 2;
+        draw_box(y + 1, dx, disk_w, h - 2, C_BORDER, "", "disks");
+        ob_move(y + 1, dx + disk_w - 4);
+        ob_fg(C_TITLE); ob_str("io");
+
+        int dy = y + 2;
+        for (int i = 0; i < g_disk_count && dy + 2 < y + h - 1; i++) {
+            disk_info_t *dk = &g_disks[i];
+            char ts[16], us[16], fs[16];
+            fmt_bytes_short(dk->total_b, ts, sizeof(ts));
+            fmt_bytes_short(dk->used_b, us, sizeof(us));
+            fmt_bytes_short(dk->free_b, fs, sizeof(fs));
+
+            ob_move(dy, dx + 1);
+            ob_fg(C_BORDER); ob_str("─");
+            ob_fg(C_TITLE); ob_str_clip(dk->label, disk_w - 8);
+            int dlen = disk_w - 2 - (int)strlen(dk->label) - (int)strlen(ts) - 1;
+            ob_fg(C_BORDER);
+            for (int k = 0; k < dlen; k++) ob_str("─");
+            ob_fg(C_ACCENT); ob_str(ts);
+            dy++;
+
+            ob_move(dy, dx + 1);
+            ob_fg(C_DIM); ob_str("IO ");
+            draw_bar(dy, dx + 4, disk_w - 6, dk->io_pct);
+            dy++;
+
+            if (dy < y + h - 1) {
+                int bw = disk_w - 4 - (int)strlen(us) - 2;
+                ob_move(dy, dx + 1);
+                ob_fg(C_TEXT); ob_str("U ");
+                if (bw > 2) draw_solid_bar(dy, dx + 3, bw, dk->used_pct);
+                ob_move(dy, dx + disk_w - (int)strlen(us) - 1);
+                ob_fg(C_TEXT); ob_str(us);
+                dy++;
+            }
+            if (dy < y + h - 1) {
+                int bw = disk_w - 4 - (int)strlen(fs) - 2;
+                ob_move(dy, dx + 1);
+                ob_fg(C_DIM); ob_str("F ");
+                if (bw > 2) draw_solid_bar(dy, dx + 3, bw, 100.0 - dk->used_pct);
+                ob_move(dy, dx + disk_w - (int)strlen(fs) - 1);
+                ob_fg(C_DIM); ob_str(fs);
+                dy++;
+            }
+        }
+        if (g_mem.swap_total_kb > 0 && dy + 1 < y + h - 1) {
+            char st[16], su[16];
+            fmt_bytes_short(g_mem.swap_total_kb * 1024ULL, st, sizeof(st));
+            fmt_bytes_short((g_mem.swap_total_kb - g_mem.swap_free_kb) * 1024ULL, su, sizeof(su));
+            ob_move(dy, dx + 1);
+            ob_fg(C_BORDER); ob_str("─");
+            ob_fg(C_TITLE); ob_str("swap");
+            int dlen = disk_w - 7 - (int)strlen(st);
+            ob_fg(C_BORDER);
+            for (int k = 0; k < dlen; k++) ob_str("─");
+            ob_fg(C_ACCENT); ob_str(st);
+            dy++;
+            int bw = disk_w - 4 - (int)strlen(su) - 2;
+            ob_move(dy, dx + 1);
+            ob_fg(C_TEXT); ob_str("U ");
+            if (bw > 2) draw_solid_bar(dy, dx + 3, bw, g_mem.swap_pct);
+            ob_move(dy, dx + disk_w - (int)strlen(su) - 1);
+            ob_fg(C_TEXT); ob_str(su);
+        }
+    }
+}
+
+static void render_net_panel(int y, int x, int w, int h) {
+    draw_box(y, x, w, h, C_BORDER, "³", "net");
+    if (g_net_count <= 0) {
+        ob_move(y + 1, x + 2);
+        ob_fg(C_DIM); ob_str("No network interfaces");
+        return;
+    }
+    net_iface_t *ni = &g_nets[g_net_sel];
+    int ifw = utf8_width(ni->name) + 2;
+    int rx = x + w - 1 - ifw;
+    if (rx > x + 6) {
+        draw_badge(y, rx, x + w - 1, ni->name, true);
+        if (rx - 6 > x + 8) { rx -= 6; draw_badge_hk(y, rx, x + w - 1, "auto", 0, g_net_auto); }
+    }
+
+    int stats_w = (w >= 44) ? 19 : (w - 2);
+    if (stats_w > w - 8) stats_w = w - 2;
+    int graph_w = w - stats_w - 3;
+    int inner_h = h - 2;
+
+    double rx_vis = hist_max_visible(&ni->hist_rx, graph_w > 0 ? graph_w : 16);
+    double tx_vis = hist_max_visible(&ni->hist_tx, graph_w > 0 ? graph_w : 16);
+    double rx_scale = g_net_auto ? (rx_vis > 256.0 ? rx_vis : 1024.0) : 1048576.0;
+    double tx_scale = g_net_auto ? (tx_vis > 256.0 ? tx_vis : 1024.0) : 1048576.0;
+    if (g_net_sync) {
+        double m = rx_scale > tx_scale ? rx_scale : tx_scale;
+        rx_scale = tx_scale = m;
+    }
+
+    if (graph_w > 6 && inner_h >= 3) {
+        int top_h = (inner_h - 1) / 2;
+        int bot_h = inner_h - 1 - top_h;
+        if (top_h < 1) top_h = 1;
+        if (bot_h < 1) bot_h = 1;
+        draw_braille_graph(y + 1, x + 1, graph_w, top_h,
+                           &ni->hist_rx, rx_scale, false, false, C_NET_RX);
+        draw_hrule_label(y + 1 + top_h, x + 1, graph_w, "▼ dl ─ ▲ ul", C_BORDER, C_DIM);
+        draw_braille_graph(y + 2 + top_h, x + 1, graph_w, bot_h,
+                           &ni->hist_tx, tx_scale, false, false, C_NET_TX);
+        char s1[16], s2[16];
+        fmt_bytes_short((uint64_t)rx_scale, s1, sizeof(s1));
+        fmt_bytes_short((uint64_t)tx_scale, s2, sizeof(s2));
+        ob_move(y + 1, x + 1); ob_fg(C_DIM); ob_fmt("%s/s", s1);
+        ob_move(y + 2 + top_h, x + 1); ob_fg(C_DIM); ob_fmt("%s/s", s2);
+    }
+
+    int sx = (graph_w > 6) ? (x + graph_w + 2) : (x + 1);
+    draw_box(y + 1, sx, stats_w, inner_h, C_BORDER, "", "download");
+    if (stats_w > 12) {
+        ob_move(y + inner_h, sx + 2);
+        ob_fg(C_TITLE); ob_str("upload");
+    }
+
+    char rxb[16], rxt[16], rxtot[16], txb[16], txt[16], txtot[16];
+    fmt_bytes_short((uint64_t)ni->rx_bps, rxb, sizeof(rxb));
+    fmt_bytes_short((uint64_t)ni->rx_top, rxt, sizeof(rxt));
+    fmt_bytes_short(ni->rx_bytes, rxtot, sizeof(rxtot));
+    fmt_bytes_short((uint64_t)ni->tx_bps, txb, sizeof(txb));
+    fmt_bytes_short((uint64_t)ni->tx_top, txt, sizeof(txt));
+    fmt_bytes_short(ni->tx_bytes, txtot, sizeof(txtot));
+
+    int max_s = stats_w - 2;
+    int block_h = 7;
+    int ry = y + 1 + (inner_h > block_h ? (inner_h - block_h) / 2 : 1);
+    char ln[64];
+    if (ry < y + h - 2) { snprintf(ln, sizeof(ln), "▼ %s/s", rxb); ob_move(ry++, sx + 1); ob_fg(C_NET_RX); ob_str_clip(ln, max_s); }
+    if (ry < y + h - 2) { snprintf(ln, sizeof(ln), "Top %s/s", rxt); ob_move(ry++, sx + 1); ob_fg(C_DIM); ob_str_clip(ln, max_s); }
+    if (ry < y + h - 2) { snprintf(ln, sizeof(ln), "Tot %s", rxtot); ob_move(ry++, sx + 1); ob_fg(C_TEXT); ob_str_clip(ln, max_s); }
+    if (ry < y + h - 2) {
+        ob_move(ry++, sx + 1); ob_fg(C_BORDER);
+        for (int k = 0; k < max_s; k++) ob_str("─");
+    }
+    if (ry < y + h - 2) { snprintf(ln, sizeof(ln), "▲ %s/s", txb); ob_move(ry++, sx + 1); ob_fg(C_NET_TX); ob_str_clip(ln, max_s); }
+    if (ry < y + h - 2) { snprintf(ln, sizeof(ln), "Top %s/s", txt); ob_move(ry++, sx + 1); ob_fg(C_DIM); ob_str_clip(ln, max_s); }
+    if (ry < y + h - 2) { snprintf(ln, sizeof(ln), "Tot %s", txtot); ob_move(ry++, sx + 1); ob_fg(C_TEXT); ob_str_clip(ln, max_s); }
+}
+
+static void render_proc_panel(int y, int x, int w, int h) {
+    g_proc_y = y; g_proc_x = x; g_proc_w = w; g_proc_h = h;
+    draw_box(y, x, w, h, C_BORDER, "⁴", "proc");
+    if (w < 30 || h < 5) return;
+
+    char flbl[80];
+    if (g_mode == MODE_FILTER) snprintf(flbl, sizeof(flbl), "f %s_", g_filter);
+    else if (g_filter[0]) snprintf(flbl, sizeof(flbl), "f %s", g_filter);
+    else copy_str(flbl, sizeof(flbl), "filter");
+    int bx = x + 7;
+    int max_bx = x + w - 1;
+    bx += draw_badge_hk(y, bx, max_bx, flbl, 0, g_mode == MODE_FILTER || g_filter[0] != '\0');
+    if (g_filter[0] != '\0') bx += draw_badge_hk(y, bx, max_bx, "del", 0, true);
+
+    char sbadge[28];
+    snprintf(sbadge, sizeof(sbadge), "◄ %s ►", SORT_NAMES[g_sort_mode]);
+    int rx = max_bx - (utf8_width(sbadge) + 2);
+    if (rx > bx) {
+        draw_badge(y, rx, max_bx, sbadge, true);
+        if (rx - 6 > bx) { rx -= 6; draw_badge_hk(y, rx, max_bx, "tree", 2, g_tree_mode); }
+        if (rx - 9 > bx) { rx -= 9; draw_badge_hk(y, rx, max_bx, "reverse", 0, g_sort_rev); }
+        if (rx - 7 > bx) { rx -= 7; draw_badge_hk(y, rx, max_bx, "pause", 0, g_proc_paused); }
+        if (rx - 10 > bx) { rx -= 10; draw_badge_hk(y, rx, max_bx, "per-core", 4, g_per_core); }
+    }
+
+    int inner_w = w - 2;
+    int c_pid = 6;
+    int c_mem = 6;
+    int c_cpu = 6;
+    int c_usr = (inner_w >= 54) ? 9 : 0;
+    int c_thr = (inner_w >= 72) ? 6 : 0;
+    int c_prog = (inner_w >= 62) ? 14 : 11;
+    int fixed = c_pid + c_prog + c_usr + c_thr + c_mem + c_cpu + 1;
+    int c_cmd = inner_w - fixed;
+    if (c_cmd < 6) {
+        c_cmd = 0;
+        c_prog = inner_w - (c_pid + c_usr + c_thr + c_mem + c_cpu + 1);
+        if (c_prog < 6) c_prog = 6;
+    }
+
+    ob_move(y + 1, x + 1);
+    ob_fg(C_TITLE);
+    ob_fmt("%*s %-*.*s", c_pid - 1, "Pid:", c_prog - 1, c_prog - 1, "Program:");
+    if (c_cmd > 0) ob_fmt(" %-*.*s", c_cmd, c_cmd, "Command:");
+    if (c_thr > 0) ob_fmt("%*s", c_thr, "Thr:");
+    if (c_usr > 0) ob_fmt(" %-*.*s", c_usr - 1, c_usr - 1, "User:");
+    ob_fmt("%*s%*s", c_mem, "MemB", c_cpu, "Cpu%");
+
+    int list_y = y + 2;
+    int list_h = h - 3;
+    g_proc_list_y = list_y;
+    g_proc_list_h = list_h;
+
+    if (g_sel_idx < g_scroll_off) g_scroll_off = g_sel_idx;
+    if (g_sel_idx >= g_scroll_off + list_h) g_scroll_off = g_sel_idx - list_h + 1;
+    if (g_scroll_off < 0) g_scroll_off = 0;
+
+    for (int r = 0; r < list_h; r++) {
+        int idx = g_scroll_off + r;
+        ob_move(list_y + r, x + 1);
+        if (idx >= g_view_count) break;
+        proc_entry_t *pe = g_view[idx];
+        bool sel = (idx == g_sel_idx);
+        ob_bg(sel ? C_SEL_BG : C_BG);
+
+        char mb[16];
+        fmt_bytes_short(pe->mem_b, mb, sizeof(mb));
+
+        char pname[64];
+        if (g_tree_mode && pe->depth > 0) {
+            int indent = pe->depth > 5 ? 5 : pe->depth;
+            snprintf(pname, sizeof(pname), "%*s%s%s", indent - 1, "",
+                     pe->tree_last ? "└" : "├", pe->comm);
+        } else {
+            copy_str(pname, sizeof(pname), pe->comm);
+        }
+
+        ob_fg(sel ? C_TEXT : C_DIM);
+        ob_fmt("%*d ", c_pid - 1, pe->pid);
+        ob_fg(sel ? C_TITLE : C_ACCENT);
+        ob_str_clip(pname, c_prog - 1);
+        int pgap = (c_prog - 1) - utf8_width(pname);
+        for (int k = 0; k < pgap; k++) ob_raw(" ", 1);
+
+        if (c_cmd > 0) {
+            ob_raw(" ", 1);
+            ob_fg(sel ? C_TEXT : C_DIM);
+            ob_str_clip(pe->cmd, c_cmd);
+            int cgap = c_cmd - utf8_width(pe->cmd);
+            for (int k = 0; k < cgap; k++) ob_raw(" ", 1);
+        }
+        if (c_thr > 0) { ob_fg(C_DIM); ob_fmt("%*d", c_thr, pe->threads); }
+        if (c_usr > 0) {
+            ob_raw(" ", 1);
+            ob_fg(C_DIM);
+            ob_str_clip(pe->user, c_usr - 1);
+            int ugap = (c_usr - 1) - utf8_width(pe->user);
+            for (int k = 0; k < ugap; k++) ob_raw(" ", 1);
+        }
+        ob_fg(pe->mem_b > 500ULL * 1024 * 1024 ? C_ACCENT : C_TEXT);
+        ob_fmt("%*s", c_mem, mb);
+        ob_fg(heat_color(pe->cpu_pct));
+        ob_fmt("%*.*f", c_cpu, 1, pe->cpu_pct);
+    }
+    ob_bg(C_BG);
+
+    if (g_view_count > list_h && list_h > 2) {
+        int bar_pos = (g_scroll_off * (list_h - 1)) / (g_view_count - list_h);
+        if (bar_pos >= list_h) bar_pos = list_h - 1;
+        ob_move(list_y + bar_pos, x + w - 1);
+        ob_fg(C_TITLE); ob_str("█");
+    }
+
+    char cnt_s[24];
+    int cl = snprintf(cnt_s, sizeof(cnt_s), " %d/%d ", g_view_count ? g_sel_idx + 1 : 0, g_view_count);
+    int hint_max = w - cl - 5;
+    if (hint_max > 4 && now_sec() < g_status_until && g_status_msg[0]) {
+        ob_move(y + h - 1, x + 2);
+        ob_fg(C_WARN);
+        ob_str_clip(g_status_msg, hint_max);
+    }
+    ob_move(y + h - 1, x + w - cl - 2);
+    ob_fg(C_TEXT); ob_str(cnt_s);
+}
+
+static void render_overlays(void) {
+    if (g_mode == MODE_INFO && g_sel_idx < g_view_count) {
+        proc_entry_t *pe = g_view[g_sel_idx];
+        int ow = 62, oh = 12;
+        if (ow > g_cols - 4) ow = g_cols - 4;
+        int oy = (g_rows - oh) / 2, ox = (g_cols - ow) / 2;
+        char title[48];
+        snprintf(title, sizeof(title), " process %d ", pe->pid);
+        draw_box(oy, ox, ow, oh, C_BORDER_HI, "", title);
+        char mb[24], vb[24];
+        fmt_bytes(pe->mem_b, mb, sizeof(mb), false);
+        fmt_bytes(pe->vsize_b, vb, sizeof(vb), false);
+        int r = oy + 2;
+        ob_move(r++, ox + 2); ob_fg(C_TITLE); ob_str("Program: "); ob_fg(C_TEXT); ob_str_clip(pe->comm, ow - 13);
+        ob_move(r++, ox + 2); ob_fg(C_TITLE); ob_str("User:    "); ob_fg(C_TEXT); ob_fmt("%s (uid %u)", pe->user, (unsigned)pe->uid);
+        ob_move(r++, ox + 2); ob_fg(C_TITLE); ob_str("PPID:    "); ob_fg(C_TEXT); ob_fmt("%d  State:%c  Nice:%d  Thr:%d", pe->ppid, pe->state, pe->nice_val, pe->threads);
+        ob_move(r++, ox + 2); ob_fg(C_TITLE); ob_str("CPU:     "); ob_fg(heat_color(pe->cpu_pct)); ob_fmt("%.2f%%", pe->cpu_pct);
+        ob_move(r++, ox + 2); ob_fg(C_TITLE); ob_str("Memory:  "); ob_fg(C_TEXT); ob_fmt("RSS %s | Virt %s", mb, vb);
+        ob_move(r++, ox + 2); ob_fg(C_TITLE); ob_str("Cmd:");
+        ob_move(r++, ox + 2); ob_fg(C_DIM); ob_str_clip(pe->cmd, ow - 4);
+        ob_move(oy + oh - 2, ox + 2); ob_fg(C_WARN); ob_str_clip("Esc/Enter close  t term  K kill  s sig  N nice", ow - 4);
+    } else if (g_mode == MODE_SIGNALS && g_sel_idx < g_view_count) {
+        proc_entry_t *pe = g_view[g_sel_idx];
+        int ow = 40, oh = NUM_SIG_ITEMS + 4;
+        int oy = (g_rows - oh) / 2, ox = (g_cols - ow) / 2;
+        char title[48];
+        snprintf(title, sizeof(title), " signal pid %d ", pe->pid);
+        draw_box(oy, ox, ow, oh, C_BORDER_HI, "", title);
+        for (int i = 0; i < NUM_SIG_ITEMS; i++) {
+            ob_move(oy + 2 + i, ox + 2);
+            if (i == g_sig_sel) { ob_bg(C_SEL_BG); ob_fg(C_TITLE); }
+            else { ob_bg(C_BG); ob_fg(C_TEXT); }
+            ob_fmt(" %-14s %-19s ", g_signals[i].name, g_signals[i].desc);
+        }
+        ob_bg(C_BG);
+        ob_move(oy + oh - 2, ox + 2); ob_fg(C_DIM); ob_str("j/k select  Enter send  Esc cancel");
+    } else if (g_mode == MODE_NICE && g_sel_idx < g_view_count) {
+        proc_entry_t *pe = g_view[g_sel_idx];
+        int ow = 40, oh = 6;
+        int oy = (g_rows - oh) / 2, ox = (g_cols - ow) / 2;
+        draw_box(oy, ox, ow, oh, C_BORDER_HI, "", " renice process ");
+        ob_move(oy + 2, ox + 2); ob_fg(C_TEXT); ob_fmt("PID %d (current nice %d)", pe->pid, pe->nice_val);
+        ob_move(oy + 3, ox + 2); ob_fg(C_TITLE); ob_fmt("New nice (-20..19): %s_", g_nice_buf);
+    } else if (g_mode == MODE_CONFIRM_KILL) {
+        int ow = 46, oh = 7;
+        if (ow > g_cols - 4) ow = g_cols - 4;
+        int oy = (g_rows - oh) / 2, ox = (g_cols - ow) / 2;
+        draw_box(oy, ox, ow, oh, C_ACCENT, "", " confirm signal ");
+        ob_move(oy + 2, ox + 2);
+        ob_fg(C_TEXT);
+        ob_fmt("Send %s to PID %d?", g_pending_sig_name, g_pending_pid);
+        ob_move(oy + 3, ox + 2);
+        ob_fg(C_DIM);
+        ob_fmt("Program: ");
+        ob_fg(C_TITLE);
+        ob_str_clip(g_pending_comm, ow - 13);
+        ob_move(oy + 5, ox + 2);
+        ob_raw("\x1b[1;4m", 6); ob_fg(C_WARN); ob_str("y"); ob_raw("\x1b[22;24m", 8);
+        ob_fg(C_TEXT); ob_str(" / Enter: Yes     ");
+        ob_raw("\x1b[1;4m", 6); ob_fg(C_WARN); ob_str("n"); ob_raw("\x1b[22;24m", 8);
+        ob_fg(C_TEXT); ob_str(" / Esc: Cancel");
+    } else if (g_mode == MODE_MENU) {
+        int ow = 58, oh = 19;
+        if (ow > g_cols - 4) ow = g_cols - 4;
+        if (oh > g_rows - 2) oh = g_rows - 2;
+        int oy = (g_rows - oh) / 2, ox = (g_cols - ow) / 2;
+        draw_box(oy, ox, ow, oh, C_BORDER_HI, "", " tm menu / btop+vim keys ");
+        const char *lines[] = {
+            " 1-5         Toggle CPU / MEM / NET / PROC / GPU",
+            " +/-         Faster / slower refresh interval",
+            " j/k  ↑/↓    Move selection down / up",
+            " gg / G      Jump to top / bottom process",
+            " ^d/^u       Page down / up",
+            " h/l  ←/→    Previous / next sort column",
+            " r / e       Reverse sort / toggle tree view",
+            " c / Space   Per-core CPU% / pause process list",
+            " f or /      Filter processes (Del/Esc clears)",
+            " F           Follow selected PID across sorts",
+            " Enter / i   Process info overlay",
+            " t / d       Terminate (SIGTERM) selected PID",
+            " K / x       Kill (SIGKILL) selected PID",
+            " s / N       Signal menu / renice selected PID",
+            " b / n       Prev / next network interface",
+            " a / z / y   NET auto-scale / zero / sync",
+            " q / ^C      Quit tm"
+        };
+        for (int i = 0; i < 17 && oy + 1 + i < oy + oh - 1; i++) {
+            ob_move(oy + 1 + i, ox + 1);
+            ob_fg(C_TEXT); ob_str_clip(lines[i], ow - 2);
+        }
+        ob_move(oy + oh - 1, ox + 2);
+        ob_fg(C_WARN); ob_str(" Esc/m/o close ");
+    }
+}
+
+static void render_frame(void) {
+    ob_clear();
+    ob_raw("\x1b[?2026h", 8);
+    ob_bg(C_BG);
+    ob_fg(C_TEXT);
+
+    int y = 0;
+    int rem_h = g_rows;
+
+    int cpu_h = 0, gpu_h = 0;
+    if (g_show_cpu) {
+        int want_gpu = (g_gpu_count > 1) ? 2 : (g_gpu_count > 0 ? 1 : 0);
+        int want_cores = (g_cpu.num_cores + 3) / 4;
+        if (want_cores < 3) want_cores = 3;
+        if (g_cols < 110 && g_cpu.num_cores > 12) want_cores = (g_cpu.num_cores + 2) / 3;
+        cpu_h = 6 + want_cores + want_gpu;
+        if (cpu_h < 9) cpu_h = 9;
+        if (cpu_h > 14) cpu_h = 14;
+        if (cpu_h > rem_h - 8) cpu_h = rem_h - 8;
+    }
+    if (g_show_gpu && g_gpu_count > 0) {
+        gpu_h = (g_gpu_count > 1 && g_cols < g_gpu_count * 44) ? ((g_rows >= 42) ? 12 : 10) : 7;
+        if (cpu_h + gpu_h > rem_h - 10) gpu_h = 0;
+    }
+
+    if (cpu_h > 0) { render_cpu_panel(y, 0, g_cols, cpu_h); y += cpu_h; rem_h -= cpu_h; }
+    if (gpu_h > 0) { render_gpu_panel(y, 0, g_cols, gpu_h); y += gpu_h; rem_h -= gpu_h; }
+
+    if (g_show_mem || g_show_net) {
+        int left_w = g_show_proc ? (g_cols * 46) / 100 : g_cols;
+        if (left_w < 38) left_w = g_cols < 38 ? g_cols : 38;
+        int proc_x = left_w;
+        int proc_w = g_cols - left_w;
+
+        if (g_show_mem && g_show_net) {
+            int disk_need = 4;
+            for (int di = 0; di < g_disk_count; di++) disk_need += 4;
+            if (g_mem.swap_total_kb > 0) disk_need += 2;
+            int mem_need = 11;
+            int mem_h = disk_need > mem_need ? disk_need : mem_need;
+            if (mem_h > rem_h - 8) mem_h = rem_h - 8;
+            if (mem_h < 8) mem_h = rem_h / 2;
+            int net_h = rem_h - mem_h;
+            render_mem_and_disks(y, 0, left_w, mem_h);
+            render_net_panel(y + mem_h, 0, left_w, net_h);
+        } else if (g_show_mem) {
+            render_mem_and_disks(y, 0, left_w, rem_h);
+        } else {
+            render_net_panel(y, 0, left_w, rem_h);
+        }
+        if (g_show_proc && proc_w >= 28)
+            render_proc_panel(y, proc_x, proc_w, rem_h);
+    } else if (g_show_proc) {
+        render_proc_panel(y, 0, g_cols, rem_h);
+    }
+
+    render_overlays();
+    ob_reset();
+    ob_raw("\x1b[?2026l", 8);
+    ob_flush();
+}
+
+static void request_sig_selected(int sig, const char *sname) {
+    if (g_sel_idx < 0 || g_sel_idx >= g_view_count) return;
+    g_pending_sig = sig;
+    g_pending_pid = g_view[g_sel_idx]->pid;
+    copy_str(g_pending_sig_name, sizeof(g_pending_sig_name), sname);
+    copy_str(g_pending_comm, sizeof(g_pending_comm), g_view[g_sel_idx]->comm);
+    g_mode = MODE_CONFIRM_KILL;
+}
+
+static void exec_pending_sig(void) {
+    if (g_pending_pid <= 0) return;
+    if (kill(g_pending_pid, g_pending_sig) == 0)
+        set_status("Sent %s to PID %d", g_pending_sig_name, g_pending_pid);
+    else
+        set_status("Failed %s PID %d: %s", g_pending_sig_name, g_pending_pid, strerror(errno));
+    g_pending_pid = -1;
+}
+
+static void scroll_to_mouse_y(int ry) {
+    if (g_view_count <= g_proc_list_h || g_proc_list_h <= 1) return;
+    int rel = ry - g_proc_list_y;
+    if (rel < 0) rel = 0;
+    if (rel > g_proc_list_h - 1) rel = g_proc_list_h - 1;
+    int max_off = g_view_count - g_proc_list_h;
+    int denom = g_proc_list_h - 1;
+    g_scroll_off = (rel * max_off + denom / 2) / denom;
+    if (g_scroll_off < 0) g_scroll_off = 0;
+    if (g_scroll_off > max_off) g_scroll_off = max_off;
+    if (g_sel_idx < g_scroll_off) g_sel_idx = g_scroll_off;
+    if (g_sel_idx >= g_scroll_off + g_proc_list_h) g_sel_idx = g_scroll_off + g_proc_list_h - 1;
+}
+
+static void handle_mouse_event(int btn, int mx, int my, char term) {
+    int rx = mx - 1, ry = my - 1;
+    if (term == 'm') {
+        g_dragging_sb = false;
+        return;
+    }
+    if (btn == 64) { if (g_sel_idx > 0) g_sel_idx--; }
+    else if (btn == 65) { if (g_sel_idx + 1 < g_view_count) g_sel_idx++; }
+    else if ((btn & 32) && g_dragging_sb) {
+        scroll_to_mouse_y(ry);
+    } else if (btn == 0 && term == 'M') {
+        if (g_view_count > g_proc_list_h &&
+            (rx == g_proc_x + g_proc_w - 1 || rx == g_proc_x + g_proc_w - 2) &&
+            ry >= g_proc_list_y && ry < g_proc_list_y + g_proc_list_h) {
+            g_dragging_sb = true;
+            scroll_to_mouse_y(ry);
+        } else if (rx >= g_proc_x && rx < g_proc_x + g_proc_w - 2 &&
+                   ry >= g_proc_list_y && ry < g_proc_list_y + g_proc_list_h) {
+            int idx = g_scroll_off + (ry - g_proc_list_y);
+            if (idx >= 0 && idx < g_view_count) {
+                g_sel_idx = idx;
+                if (g_follow_pid) g_followed_pid = g_view[idx]->pid;
+            }
+        }
+    }
+}
+
+static void move_page(int dir) {
+    int step = g_proc_list_h > 2 ? g_proc_list_h / 2 : 5;
+    g_sel_idx += dir * step;
+    if (g_sel_idx < 0) g_sel_idx = 0;
+    if (g_sel_idx >= g_view_count) g_sel_idx = g_view_count > 0 ? g_view_count - 1 : 0;
+}
+
+static void handle_key_normal(int ch, const char *esc_buf, int esc_len) {
+    if (esc_len > 0) {
+        g_pending_g = false;
+                if (strcmp(esc_buf, "[A") == 0) { if (g_sel_idx > 0) g_sel_idx--; return; }
+        if (strcmp(esc_buf, "[B") == 0) { if (g_sel_idx + 1 < g_view_count) g_sel_idx++; return; }
+        if (strcmp(esc_buf, "[C") == 0) { g_sort_mode = (g_sort_mode + 1) % SORT_COUNT; rebuild_proc_view(); return; }
+        if (strcmp(esc_buf, "[D") == 0) { g_sort_mode = (g_sort_mode + SORT_COUNT - 1) % SORT_COUNT; rebuild_proc_view(); return; }
+        if (strcmp(esc_buf, "[5~") == 0) { move_page(-1); return; }
+        if (strcmp(esc_buf, "[6~") == 0) { move_page(1); return; }
+        if (strcmp(esc_buf, "[H") == 0 || strcmp(esc_buf, "[1~") == 0) { g_sel_idx = 0; return; }
+        if (strcmp(esc_buf, "[F") == 0 || strcmp(esc_buf, "[4~") == 0) { g_sel_idx = g_view_count > 0 ? g_view_count - 1 : 0; return; }
+        if (strcmp(esc_buf, "[3~") == 0) { if (g_filter[0]) { g_filter[0] = '\0'; g_filter_len = 0; g_sel_idx = 0; g_scroll_off = 0; rebuild_proc_view(); set_status("Filter cleared"); } return; }
+        return;
+    }
+
+    if (ch == 'g') {
+        if (g_pending_g) { g_sel_idx = 0; g_pending_g = false; }
+        else g_pending_g = true;
+        return;
+    }
+    g_pending_g = false;
+
+    switch (ch) {
+        case 'q': case 'Q': case 3: g_running = 0; break;
+        case 27: case 'm': case 'o': case '?': g_mode = MODE_MENU; break;
+        case 'j': if (g_sel_idx + 1 < g_view_count) g_sel_idx++; break;
+        case 'k': if (g_sel_idx > 0) g_sel_idx--; break;
+        case 'G': g_sel_idx = g_view_count > 0 ? g_view_count - 1 : 0; break;
+        case 4:   move_page(1); break;
+        case 21:  move_page(-1); break;
+        case 'h': g_sort_mode = (g_sort_mode + SORT_COUNT - 1) % SORT_COUNT; rebuild_proc_view(); break;
+        case 'l': g_sort_mode = (g_sort_mode + 1) % SORT_COUNT; rebuild_proc_view(); break;
+        case '\r': case '\n': case 'i': if (g_view_count > 0) g_mode = MODE_INFO; break;
+        case 'f': case '/': g_mode = MODE_FILTER; break;
+        case 'p': case ' ': g_proc_paused = !g_proc_paused; set_status(g_proc_paused ? "Process list paused" : "Process list resumed"); break;
+        case 'c': g_per_core = !g_per_core; collect_procs(); rebuild_proc_view(); break;
+        case 'r': g_sort_rev = !g_sort_rev; rebuild_proc_view(); break;
+        case 'e': g_tree_mode = !g_tree_mode; rebuild_proc_view(); break;
+        case 'F':
+            g_follow_pid = !g_follow_pid;
+            if (g_follow_pid && g_sel_idx < g_view_count) {
+                g_followed_pid = g_view[g_sel_idx]->pid;
+                set_status("Following PID %d", g_followed_pid);
+            } else {
+                g_followed_pid = -1;
+                set_status("Follow off");
+            }
+            break;
+        case 't': case 'd': request_sig_selected(SIGTERM, "SIGTERM"); break;
+        case 'K': case 'x': request_sig_selected(SIGKILL, "SIGKILL"); break;
+        case 's': if (g_view_count > 0) { g_sig_sel = 0; g_mode = MODE_SIGNALS; } break;
+        case 'N': if (g_view_count > 0) { g_nice_buf[0] = '\0'; g_mode = MODE_NICE; } break;
+        case 'b': if (g_net_count > 0) { g_net_sel = (g_net_sel + g_net_count - 1) % g_net_count; g_net_user_picked = true; } break;
+        case 'n': if (g_net_count > 0) { g_net_sel = (g_net_sel + 1) % g_net_count; g_net_user_picked = true; } break;
+        case 'a': g_net_auto = !g_net_auto; break;
+        case 'z': g_net_zero = !g_net_zero; break;
+        case 'y': g_net_sync = !g_net_sync; break;
+        case '+': case '=':
+            g_interval_ms = g_interval_ms <= 200 ? 200 : g_interval_ms - 200;
+            set_status("Refresh: %dms", g_interval_ms);
+            break;
+        case '-': case '_':
+            g_interval_ms = g_interval_ms >= 10000 ? 10000 : g_interval_ms + 200;
+            set_status("Refresh: %dms", g_interval_ms);
+            break;
+        case '1': g_show_cpu  = !g_show_cpu;  break;
+        case '2': g_show_mem  = !g_show_mem;  break;
+        case '3': g_show_net  = !g_show_net;  break;
+        case '4': g_show_proc = !g_show_proc; break;
+        case '5': g_show_gpu  = !g_show_gpu;  break;
+        default: break;
+    }
+}
+
+static char g_inbuf[512];
+static int  g_inlen = 0;
+
+static void dispatch_single_key(unsigned char c) {
+    if (g_mode == MODE_FILTER) {
+        if (c == '\r' || c == '\n') g_mode = MODE_NORMAL;
+        else if (c == 127 || c == 8) {
+            if (g_filter_len > 0) g_filter[--g_filter_len] = '\0';
+        } else if (c >= 32 && c < 127 && g_filter_len < FILTER_MAX - 1) {
+            g_filter[g_filter_len++] = (char)c;
+            g_filter[g_filter_len] = '\0';
+        }
+        g_sel_idx = 0; g_scroll_off = 0;
+        rebuild_proc_view();
+        return;
+    }
+    if (g_mode == MODE_SIGNALS) {
+        if (c == 'k' && g_sig_sel > 0) g_sig_sel--;
+        else if (c == 'j' && g_sig_sel + 1 < NUM_SIG_ITEMS) g_sig_sel++;
+        else if (c == '\r' || c == '\n') request_sig_selected(g_signals[g_sig_sel].num, g_signals[g_sig_sel].name);
+        else if (c == 'q' || c == 's') g_mode = MODE_NORMAL;
+        return;
+    }
+    if (g_mode == MODE_NICE) {
+        if (c == '\r' || c == '\n') {
+            int nv = atoi(g_nice_buf);
+            if (nv >= -20 && nv <= 19 && g_sel_idx < g_view_count) {
+                pid_t pid = g_view[g_sel_idx]->pid;
+                if (setpriority(PRIO_PROCESS, (id_t)pid, nv) == 0) set_status("Set nice(%d) = %d", pid, nv);
+                else set_status("renice failed: %s", strerror(errno));
+            }
+            g_mode = MODE_NORMAL;
+        } else if (c == 127 || c == 8) {
+            size_t l = strlen(g_nice_buf);
+            if (l > 0) g_nice_buf[l - 1] = '\0';
+        } else if ((isdigit(c) || c == '-') && strlen(g_nice_buf) < 4) {
+            size_t l = strlen(g_nice_buf);
+            g_nice_buf[l] = (char)c;
+            g_nice_buf[l + 1] = '\0';
+        }
+        return;
+    }
+    if (g_mode == MODE_INFO) {
+        if (c == '\r' || c == '\n' || c == 'q' || c == 'i') g_mode = MODE_NORMAL;
+        else if (c == 't' || c == 'd') request_sig_selected(SIGTERM, "SIGTERM");
+        else if (c == 'K' || c == 'x') request_sig_selected(SIGKILL, "SIGKILL");
+        else if (c == 's') { g_sig_sel = 0; g_mode = MODE_SIGNALS; }
+        else if (c == 'N') { g_nice_buf[0] = '\0'; g_mode = MODE_NICE; }
+        return;
+    }
+    if (g_mode == MODE_CONFIRM_KILL) {
+        if (c == 'y' || c == 'Y' || c == '\r' || c == '\n') {
+            exec_pending_sig();
+            g_mode = MODE_NORMAL;
+        } else if (c == 'n' || c == 'N' || c == 'q' || c == 'Q') {
+            set_status("Cancelled");
+            g_mode = MODE_NORMAL;
+        }
+        return;
+    }
+    if (g_mode == MODE_MENU) {
+        if (c == 'q' || c == 'Q') g_running = 0;
+        else g_mode = MODE_NORMAL;
+        return;
+    }
+    handle_key_normal((int)c, "", 0);
+}
+
+static void dispatch_csi(const char *esc, int elen) {
+    if (g_mode == MODE_SIGNALS) {
+        if (elen == 2 && esc[1] == 'A' && g_sig_sel > 0) g_sig_sel--;
+        else if (elen == 2 && esc[1] == 'B' && g_sig_sel + 1 < NUM_SIG_ITEMS) g_sig_sel++;
+        return;
+    }
+    if (g_mode == MODE_FILTER && elen == 3 && strcmp(esc, "[3~") == 0) {
+        g_filter[0] = '\0'; g_filter_len = 0; g_sel_idx = 0; g_scroll_off = 0;
+        g_mode = MODE_NORMAL; rebuild_proc_view(); set_status("Filter cleared");
+        return;
+    }
+    if (g_mode == MODE_NORMAL) handle_key_normal(0, esc, elen);
+}
+
+static bool process_input(void) {
+    int avail = (int)sizeof(g_inbuf) - 1 - g_inlen;
+    if (avail > 0) {
+        ssize_t n = read(STDIN_FILENO, g_inbuf + g_inlen, (size_t)avail);
+        if (n > 0) g_inlen += (int)n;
+        else if (g_inlen == 0) return false;
+    }
+    g_inbuf[g_inlen] = '\0';
+
+    bool changed = false;
+    int pos = 0;
+    while (pos < g_inlen) {
+        unsigned char c = (unsigned char)g_inbuf[pos];
+        if (c == 27) {
+            if (pos + 1 >= g_inlen) {
+                if (g_inlen == 1) {
+                    struct pollfd p = { .fd = STDIN_FILENO, .events = POLLIN };
+                    if (poll(&p, 1, 12) > 0) break;
+                    if (g_mode == MODE_FILTER) {
+                        g_filter[0] = '\0'; g_filter_len = 0; g_mode = MODE_NORMAL;
+                        g_sel_idx = 0; g_scroll_off = 0; rebuild_proc_view();
+                    } else if (g_mode != MODE_NORMAL) {
+                        g_mode = MODE_NORMAL;
+                    } else {
+                        g_mode = MODE_MENU;
+                    }
+                    pos++;
+                    changed = true;
+                    continue;
+                }
+                break;
+            }
+            if (g_inbuf[pos + 1] == '[') {
+                int j = pos + 2;
+                if (j < g_inlen && g_inbuf[j] == '<') {
+                    j++;
+                    while (j < g_inlen && (isdigit((unsigned char)g_inbuf[j]) || g_inbuf[j] == ';')) j++;
+                    if (j >= g_inlen) break;
+                    char term = g_inbuf[j];
+                    if (term == 'M' || term == 'm') {
+                        int btn = 0, mx = 0, my = 0;
+                        if (sscanf(g_inbuf + pos + 3, "%d;%d;%d", &btn, &mx, &my) == 3) {
+                            handle_mouse_event(btn, mx, my, term);
+                            changed = true;
+                        }
+                        pos = j + 1;
+                        continue;
+                    }
+                    pos = j + 1;
+                    continue;
+                }
+                while (j < g_inlen && ((unsigned char)g_inbuf[j] < 0x40 || (unsigned char)g_inbuf[j] > 0x7E)) j++;
+                if (j >= g_inlen) break;
+                char esc[16];
+                int elen = j - (pos + 1) + 1;
+                if (elen >= (int)sizeof(esc)) elen = (int)sizeof(esc) - 1;
+                memcpy(esc, g_inbuf + pos + 1, (size_t)elen);
+                esc[elen] = '\0';
+                dispatch_csi(esc, elen);
+                pos = j + 1;
+                changed = true;
+                continue;
+            }
+            pos += 2;
+            continue;
+        }
+        dispatch_single_key(c);
+        pos++;
+        changed = true;
+    }
+
+    if (pos > 0) {
+        g_inlen -= pos;
+        if (g_inlen > 0) memmove(g_inbuf, g_inbuf + pos, (size_t)g_inlen);
+    }
+    return changed;
+}
+
+static void print_help(const char *prog) {
+    fprintf(stderr,
+        "tm — fast, minimal C system monitor (btop+vim style)\n"
+        "Usage: %s [options]\n"
+        "  -d <ms>   Refresh interval in ms (default: 2000, min: 200)\n"
+        "  -t        Start with process tree view\n"
+        "  -s <col>  Initial sort: cpu, mem, pid, name, threads, user\n"
+        "  -g        Enable NVIDIA stats via nvidia-smi (0 extra RAM)\n"
+        "  -h        Show this help\n",
+        prog);
+}
+
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_help(argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
+            g_interval_ms = atoi(argv[++i]);
+            if (g_interval_ms < 200) g_interval_ms = 200;
+            if (g_interval_ms > 10000) g_interval_ms = 10000;
+        } else if (strcmp(argv[i], "-g") == 0) {
+            g_use_nvml = true;
+        } else if (strcmp(argv[i], "-t") == 0) {
+            g_tree_mode = true;
+        } else if (strcmp(argv[i], "-s") == 0 && i + 1 < argc) {
+            const char *s = argv[++i];
+            if (strcmp(s, "cpu") == 0) g_sort_mode = SORT_CPU;
+            else if (strcmp(s, "mem") == 0) g_sort_mode = SORT_MEM;
+            else if (strcmp(s, "pid") == 0) g_sort_mode = SORT_PID;
+            else if (strcmp(s, "name") == 0) g_sort_mode = SORT_NAME;
+            else if (strcmp(s, "threads") == 0) g_sort_mode = SORT_THREADS;
+            else if (strcmp(s, "user") == 0) g_sort_mode = SORT_USER;
+        }
+    }
+
+    g_page_size = sysconf(_SC_PAGESIZE);
+    if (g_page_size <= 0) g_page_size = 4096;
+
+    signal(SIGINT, on_sigint);
+    signal(SIGTERM, on_sigint);
+    signal(SIGWINCH, on_sigwinch);
+
+    cpu_init_model();
+    gpu_init();
+
+    if (!term_init()) {
+        fprintf(stderr, "tm: must be run in an interactive TTY\n");
+        return 1;
+    }
+
+    ensure_proc_cap(128);
+    collect_all(0.1);
+    g_last_sample_ts = now_sec();
+    render_frame();
+
+    struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN };
+    bool first_tick = true;
+    bool need_render = false;
+    double last_render = now_sec();
+    while (g_running) {
+        double now = now_sec();
+        double cur_int = first_tick ? 0.15 : ((double)g_interval_ms / 1000.0);
+        double next_at = g_last_sample_ts + cur_int;
+        int timeout_ms = (int)((next_at - now) * 1000.0);
+        if (need_render) {
+            int rwait = (int)((last_render + 0.010 - now) * 1000.0);
+            if (rwait < 0) rwait = 0;
+            if (rwait < timeout_ms) timeout_ms = rwait;
+        }
+        if (timeout_ms < 0) timeout_ms = 0;
+
+        int pr = poll(&pfd, 1, timeout_ms);
+
+        if (g_resized) {
+            g_resized = 0;
+            term_update_size();
+            need_render = true;
+        }
+        if (pr > 0 && (pfd.revents & POLLIN)) {
+            if (process_input()) need_render = true;
+            struct pollfd p2 = { .fd = STDIN_FILENO, .events = POLLIN };
+            while (poll(&p2, 1, 0) > 0) {
+                if (process_input()) need_render = true;
+                else break;
+            }
+        }
+        now = now_sec();
+        if (now >= g_last_sample_ts + cur_int) {
+            first_tick = false;
+            double dt = now - g_last_sample_ts;
+            g_last_sample_ts = now;
+            collect_all(dt);
+            need_render = true;
+        }
+        if (need_render && (now - last_render >= 0.010 || g_mode != MODE_NORMAL)) {
+            render_frame();
+            last_render = now_sec();
+            need_render = false;
+        }
+    }
+
+    free_all_mem();
+    term_restore();
+    return 0;
+}
