@@ -410,6 +410,7 @@ static int            g_proc_y = 0, g_proc_x = 0, g_proc_w = 0, g_proc_h = 0;
 static int            g_proc_list_y = 0, g_proc_list_h = 0;
 static bool           g_dragging_sb = false;
 static int            g_sb_grab_off = 0;
+static bool           g_follow_sel = true;
 
 typedef struct { int num; const char *name; const char *desc; } sig_item_t;
 static const sig_item_t g_signals[] = {
@@ -2074,8 +2075,12 @@ static void render_proc_panel(int y, int x, int w, int h) {
     g_proc_list_y = list_y;
     g_proc_list_h = list_h;
 
-    if (g_sel_idx < g_scroll_off) g_scroll_off = g_sel_idx;
-    if (g_sel_idx >= g_scroll_off + list_h) g_scroll_off = g_sel_idx - list_h + 1;
+    int max_off = g_view_count > list_h ? g_view_count - list_h : 0;
+    if (g_follow_sel) {
+        if (g_sel_idx < g_scroll_off) g_scroll_off = g_sel_idx;
+        if (g_sel_idx >= g_scroll_off + list_h) g_scroll_off = g_sel_idx - list_h + 1;
+    }
+    if (g_scroll_off > max_off) g_scroll_off = max_off;
     if (g_scroll_off < 0) g_scroll_off = 0;
 
     for (int r = 0; r < list_h; r++) {
@@ -2359,8 +2364,7 @@ static void scroll_to_mouse_y(int ry) {
     g_scroll_off = (new_ty * max_off + track / 2) / track;
     if (g_scroll_off < 0) g_scroll_off = 0;
     if (g_scroll_off > max_off) g_scroll_off = max_off;
-    if (g_sel_idx < g_scroll_off) g_sel_idx = g_scroll_off;
-    if (g_sel_idx >= g_scroll_off + g_proc_list_h) g_sel_idx = g_scroll_off + g_proc_list_h - 1;
+    g_follow_sel = false;
 }
 
 static void handle_mouse_event(int btn, int mx, int my, char term) {
@@ -2369,8 +2373,18 @@ static void handle_mouse_event(int btn, int mx, int my, char term) {
         g_dragging_sb = false;
         return;
     }
-    if (btn == 64) { if (g_sel_idx > 0) g_sel_idx--; }
-    else if (btn == 65) { if (g_sel_idx + 1 < g_view_count) g_sel_idx++; }
+    if (btn == 64) {
+        if (g_scroll_off > 0) {
+            g_scroll_off--;
+            g_follow_sel = false;
+        }
+    } else if (btn == 65) {
+        int max_off = g_view_count > g_proc_list_h ? g_view_count - g_proc_list_h : 0;
+        if (g_scroll_off < max_off) {
+            g_scroll_off++;
+            g_follow_sel = false;
+        }
+    }
     else if ((btn & 32) && g_dragging_sb) {
         scroll_to_mouse_y(ry);
     } else if (btn == 0 && term == 'M') {
@@ -2403,25 +2417,26 @@ static void move_page(int dir) {
     g_sel_idx += dir * step;
     if (g_sel_idx < 0) g_sel_idx = 0;
     if (g_sel_idx >= g_view_count) g_sel_idx = g_view_count > 0 ? g_view_count - 1 : 0;
+    g_follow_sel = true;
 }
 
 static void handle_key_normal(int ch, const char *esc_buf, int esc_len) {
     if (esc_len > 0) {
         g_pending_g = false;
-                if (strcmp(esc_buf, "[A") == 0) { if (g_sel_idx > 0) g_sel_idx--; return; }
-        if (strcmp(esc_buf, "[B") == 0) { if (g_sel_idx + 1 < g_view_count) g_sel_idx++; return; }
+        if (strcmp(esc_buf, "[A") == 0) { if (g_sel_idx > 0) g_sel_idx--; g_follow_sel = true; return; }
+        if (strcmp(esc_buf, "[B") == 0) { if (g_sel_idx + 1 < g_view_count) g_sel_idx++; g_follow_sel = true; return; }
         if (strcmp(esc_buf, "[C") == 0) { g_sort_mode = (g_sort_mode + 1) % SORT_COUNT; rebuild_proc_view(); return; }
         if (strcmp(esc_buf, "[D") == 0) { g_sort_mode = (g_sort_mode + SORT_COUNT - 1) % SORT_COUNT; rebuild_proc_view(); return; }
         if (strcmp(esc_buf, "[5~") == 0) { move_page(-1); return; }
         if (strcmp(esc_buf, "[6~") == 0) { move_page(1); return; }
-        if (strcmp(esc_buf, "[H") == 0 || strcmp(esc_buf, "[1~") == 0) { g_sel_idx = 0; return; }
-        if (strcmp(esc_buf, "[F") == 0 || strcmp(esc_buf, "[4~") == 0) { g_sel_idx = g_view_count > 0 ? g_view_count - 1 : 0; return; }
+        if (strcmp(esc_buf, "[H") == 0 || strcmp(esc_buf, "[1~") == 0) { g_sel_idx = 0; g_follow_sel = true; return; }
+        if (strcmp(esc_buf, "[F") == 0 || strcmp(esc_buf, "[4~") == 0) { g_sel_idx = g_view_count > 0 ? g_view_count - 1 : 0; g_follow_sel = true; return; }
         if (strcmp(esc_buf, "[3~") == 0) { if (g_filter[0]) { g_filter[0] = '\0'; g_filter_len = 0; g_sel_idx = 0; g_scroll_off = 0; rebuild_proc_view(); set_status("Filter cleared"); } return; }
         return;
     }
 
     if (ch == 'g') {
-        if (g_pending_g) { g_sel_idx = 0; g_pending_g = false; }
+        if (g_pending_g) { g_sel_idx = 0; g_follow_sel = true; g_pending_g = false; }
         else g_pending_g = true;
         return;
     }
@@ -2430,9 +2445,9 @@ static void handle_key_normal(int ch, const char *esc_buf, int esc_len) {
     switch (ch) {
         case 'q': case 'Q': case 3: g_running = 0; break;
         case 27: case 'm': case 'o': case '?': g_mode = MODE_MENU; break;
-        case 'j': if (g_sel_idx + 1 < g_view_count) g_sel_idx++; break;
-        case 'k': if (g_sel_idx > 0) g_sel_idx--; break;
-        case 'G': g_sel_idx = g_view_count > 0 ? g_view_count - 1 : 0; break;
+        case 'j': if (g_sel_idx + 1 < g_view_count) g_sel_idx++; g_follow_sel = true; break;
+        case 'k': if (g_sel_idx > 0) g_sel_idx--; g_follow_sel = true; break;
+        case 'G': g_sel_idx = g_view_count > 0 ? g_view_count - 1 : 0; g_follow_sel = true; break;
         case 4:   move_page(1); break;
         case 21:  move_page(-1); break;
         case 'h': g_sort_mode = (g_sort_mode + SORT_COUNT - 1) % SORT_COUNT; rebuild_proc_view(); break;
