@@ -92,8 +92,88 @@ typedef struct {
     size_t cap;
 } outbuf_t;
 
+typedef struct {
+    char    ch[4];
+    uint8_t len;
+    uint8_t attr;
+    rgb_t   fg;
+    rgb_t   bg;
+} cell_t;
+
 static outbuf_t g_out = {0};
 static char g_scratch[SCRATCH_SZ];
+
+static bool    g_is_linux_tty = false;
+static bool    g_use_sync = true;
+static cell_t *g_cur_buf = NULL;
+static cell_t *g_prev_buf = NULL;
+static int     g_rows = 40, g_cols = 120;
+static int     g_buf_rows = 0;
+static int     g_buf_cols = 0;
+static bool    g_force_full = true;
+static int     g_cur_r = 0;
+static int     g_cur_c = 0;
+static rgb_t   g_cur_fg = { 224, 214, 206 };
+static rgb_t   g_cur_bg = { 28,  25,  24 };
+static uint8_t g_cur_attr = 0;
+
+static void detect_term_caps(void) {
+    const char *term = getenv("TERM");
+    const char *ct = getenv("COLORTERM");
+    if (term && strcmp(term, "linux") == 0) {
+        g_is_linux_tty = true;
+        g_use_sync = false;
+    } else if (ct && (strstr(ct, "truecolor") || strstr(ct, "24bit"))) {
+        g_is_linux_tty = false;
+        g_use_sync = true;
+    } else if (term && (strstr(term, "xterm") || strstr(term, "kitty") ||
+                        strstr(term, "alacritty") || strstr(term, "foot") ||
+                        strstr(term, "wezterm") || strstr(term, "tmux") ||
+                        strstr(term, "screen") || strstr(term, "256color"))) {
+        g_is_linux_tty = false;
+        g_use_sync = true;
+    } else {
+        g_is_linux_tty = false;
+        g_use_sync = false;
+    }
+}
+
+static int rgb_to_ansi16(rgb_t c) {
+    static const rgb_t pal[16] = {
+        {   0,   0,   0 }, { 170,   0,   0 }, {   0, 170,   0 }, { 170,  85,   0 },
+        {   0,   0, 170 }, { 170,   0, 170 }, {   0, 170, 170 }, { 170, 170, 170 },
+        {  85,  85,  85 }, { 255,  85,  85 }, {  85, 255,  85 }, { 255, 255,  85 },
+        {  85,  85, 255 }, { 255,  85, 255 }, {  85, 255, 255 }, { 255, 255, 255 }
+    };
+    int best = 7;
+    int best_d = 0x7fffffff;
+    for (int i = 0; i < 16; i++) {
+        int dr = (int)c.r - (int)pal[i].r;
+        int dg = (int)c.g - (int)pal[i].g;
+        int db = (int)c.b - (int)pal[i].b;
+        int d = dr * dr + dg * dg + db * db;
+        if (d < best_d) { best_d = d; best = i; }
+    }
+    return best;
+}
+
+static inline bool rgb_eq(rgb_t a, rgb_t b) {
+    return a.r == b.r && a.g == b.g && a.b == b.b;
+}
+
+static void screen_ensure_size(void) {
+    if (g_buf_rows == g_rows && g_buf_cols == g_cols && g_cur_buf && g_prev_buf) return;
+    free(g_cur_buf);
+    free(g_prev_buf);
+    size_t n = (size_t)g_rows * (size_t)g_cols;
+    if (n == 0) n = 1;
+    g_cur_buf = calloc(n, sizeof(cell_t));
+    g_prev_buf = calloc(n, sizeof(cell_t));
+    if (!g_cur_buf || !g_prev_buf) _exit(1);
+    g_buf_rows = g_rows;
+    g_buf_cols = g_cols;
+    g_force_full = true;
+}
 
 static void ob_reserve(size_t extra) {
     if (g_out.len + extra + 1 <= g_out.cap) return;
@@ -105,12 +185,79 @@ static void ob_reserve(size_t extra) {
     g_out.cap = ncap;
 }
 
-static inline void ob_clear(void) { g_out.len = 0; }
-
-static inline void ob_raw(const char *s, size_t n) {
+static void out_raw(const char *s, size_t n) {
     ob_reserve(n);
     memcpy(g_out.data + g_out.len, s, n);
     g_out.len += n;
+}
+
+static void out_fmt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void out_fmt(const char *fmt, ...) {
+    ob_reserve(128);
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(g_out.data + g_out.len, g_out.cap - g_out.len, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if ((size_t)n >= g_out.cap - g_out.len) {
+        ob_reserve((size_t)n + 16);
+        va_start(ap, fmt);
+        n = vsnprintf(g_out.data + g_out.len, g_out.cap - g_out.len, fmt, ap);
+        va_end(ap);
+    }
+    if (n > 0) g_out.len += (size_t)n;
+}
+
+static void ob_clear(void) {
+    g_out.len = 0;
+    screen_ensure_size();
+    size_t total = (size_t)g_buf_rows * (size_t)g_buf_cols;
+    for (size_t i = 0; i < total; i++) {
+        g_cur_buf[i].ch[0] = ' ';
+        g_cur_buf[i].len = 1;
+        g_cur_buf[i].attr = 0;
+        g_cur_buf[i].fg = C_TEXT;
+        g_cur_buf[i].bg = C_BG;
+    }
+    g_cur_r = 0;
+    g_cur_c = 0;
+    g_cur_fg = C_TEXT;
+    g_cur_bg = C_BG;
+    g_cur_attr = 0;
+}
+
+static void ob_raw(const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == 0x1b && i + 1 < n && s[i + 1] == '[') {
+            size_t j = i + 2;
+            while (j < n && (unsigned char)s[j] != 'm') j++;
+            if (j < n && s[j] == 'm') {
+                size_t slen = j - (i + 2);
+                if (slen == 3 && memcmp(s + i + 2, "1;4", 3) == 0) g_cur_attr |= 3;
+                else if (slen == 5 && memcmp(s + i + 2, "22;24", 5) == 0) g_cur_attr &= (uint8_t)~3u;
+                else if (slen == 1 && s[i + 2] == '0') { g_cur_attr = 0; g_cur_fg = C_TEXT; g_cur_bg = C_BG; }
+                i = j + 1;
+                continue;
+            }
+        }
+        size_t clen = 1;
+        if ((c & 0xE0u) == 0xC0u) clen = 2;
+        else if ((c & 0xF0u) == 0xE0u) clen = 3;
+        else if ((c & 0xF8u) == 0xF0u) clen = 4;
+        if (i + clen > n) clen = n - i;
+        if (g_cur_r >= 0 && g_cur_r < g_buf_rows && g_cur_c >= 0 && g_cur_c < g_buf_cols) {
+            cell_t *cell = &g_cur_buf[(size_t)g_cur_r * (size_t)g_buf_cols + (size_t)g_cur_c];
+            memcpy(cell->ch, s + i, clen);
+            cell->len = (uint8_t)clen;
+            cell->attr = g_cur_attr;
+            cell->fg = g_cur_fg;
+            cell->bg = g_cur_bg;
+        }
+        g_cur_c++;
+        i += clen;
+    }
 }
 
 static inline void ob_str(const char *s) { ob_raw(s, strlen(s)); }
@@ -132,30 +279,113 @@ static void ob_str_clip(const char *s, int max_cols) {
 
 static void ob_fmt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void ob_fmt(const char *fmt, ...) {
-    ob_reserve(256);
+    char tmp[512];
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(g_out.data + g_out.len, g_out.cap - g_out.len, fmt, ap);
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
-    if (n < 0) return;
-    if ((size_t)n >= g_out.cap - g_out.len) {
-        ob_reserve((size_t)n + 16);
+    if (n <= 0) return;
+    if ((size_t)n < sizeof(tmp)) {
+        ob_raw(tmp, (size_t)n);
+    } else {
+        char *dyn = malloc((size_t)n + 1);
+        if (!dyn) return;
         va_start(ap, fmt);
-        n = vsnprintf(g_out.data + g_out.len, g_out.cap - g_out.len, fmt, ap);
+        n = vsnprintf(dyn, (size_t)n + 1, fmt, ap);
         va_end(ap);
+        if (n > 0) ob_raw(dyn, (size_t)n);
+        free(dyn);
     }
-    if (n > 0) g_out.len += (size_t)n;
 }
 
 static inline void ob_move(int r, int c) {
-    if (r < 0) r = 0;
-    if (c < 0) c = 0;
-    ob_fmt("\x1b[%d;%dH", r + 1, c + 1);
+    g_cur_r = r < 0 ? 0 : r;
+    g_cur_c = c < 0 ? 0 : c;
 }
 
-static inline void ob_fg(rgb_t c) { ob_fmt("\x1b[38;2;%u;%u;%um", c.r, c.g, c.b); }
-static inline void ob_bg(rgb_t c) { if (c.r == C_BG.r && c.g == C_BG.g && c.b == C_BG.b) ob_raw("\x1b[49m", 5); else ob_fmt("\x1b[48;2;%u;%u;%um", c.r, c.g, c.b); }
-static inline void ob_reset(void) { ob_raw("\x1b[0m", 4); }
+static inline void ob_fg(rgb_t c) { g_cur_fg = c; }
+static inline void ob_bg(rgb_t c) { g_cur_bg = c; }
+static inline void ob_reset(void) { g_cur_attr = 0; g_cur_fg = C_TEXT; g_cur_bg = C_BG; }
+
+static void screen_present(void) {
+    g_out.len = 0;
+    if (g_use_sync) out_raw("\x1b[?2026h", 8);
+    if (g_force_full) out_raw("\x1b[0m\x1b[2J", 8);
+
+    int last_r = -1, last_c = -1;
+    bool have_fg = false, have_bg = false, have_attr = false;
+    rgb_t last_fg = {0}, last_bg = {0};
+    int last_fg16 = -1, last_bg16 = -1;
+    uint8_t last_attr = 0;
+
+    for (int r = 0; r < g_buf_rows; r++) {
+        for (int c = 0; c < g_buf_cols; c++) {
+            size_t idx = (size_t)r * (size_t)g_buf_cols + (size_t)c;
+            cell_t *cur = &g_cur_buf[idx];
+            cell_t *prv = &g_prev_buf[idx];
+            if (!g_force_full &&
+                cur->len == prv->len &&
+                cur->attr == prv->attr &&
+                rgb_eq(cur->fg, prv->fg) &&
+                rgb_eq(cur->bg, prv->bg) &&
+                memcmp(cur->ch, prv->ch, cur->len) == 0) {
+                continue;
+            }
+            if (r != last_r || c != last_c) {
+                out_fmt("\x1b[%d;%dH", r + 1, c + 1);
+            }
+            if (!have_attr || cur->attr != last_attr) {
+                if (cur->attr & 2) out_raw("\x1b[4m", 4);
+                else out_raw("\x1b[24m", 5);
+                if (!g_is_linux_tty) {
+                    if (cur->attr & 1) out_raw("\x1b[1m", 4);
+                    else out_raw("\x1b[22m", 5);
+                }
+                last_attr = cur->attr;
+                have_attr = true;
+            }
+            if (g_is_linux_tty) {
+                int fg16 = rgb_to_ansi16(cur->fg);
+                if (cur->attr & 1 && fg16 < 8) fg16 += 8;
+                if (!have_fg || fg16 != last_fg16) {
+                    if (fg16 >= 8) out_fmt("\x1b[1;%dm", 30 + (fg16 - 8));
+                    else out_fmt("\x1b[22;%dm", 30 + fg16);
+                    last_fg16 = fg16;
+                    have_fg = true;
+                }
+                int bg16 = rgb_eq(cur->bg, C_BG) ? -1 : 4;
+                if (!have_bg || bg16 != last_bg16) {
+                    if (bg16 < 0) out_raw("\x1b[49m", 5);
+                    else out_fmt("\x1b[%dm", 40 + bg16);
+                    last_bg16 = bg16;
+                    have_bg = true;
+                }
+            } else {
+                if (!have_fg || !rgb_eq(cur->fg, last_fg)) {
+                    out_fmt("\x1b[38;2;%u;%u;%um", cur->fg.r, cur->fg.g, cur->fg.b);
+                    last_fg = cur->fg;
+                    have_fg = true;
+                }
+                if (!have_bg || !rgb_eq(cur->bg, last_bg)) {
+                    if (rgb_eq(cur->bg, C_BG)) out_raw("\x1b[49m", 5);
+                    else out_fmt("\x1b[48;2;%u;%u;%um", cur->bg.r, cur->bg.g, cur->bg.b);
+                    last_bg = cur->bg;
+                    have_bg = true;
+                }
+            }
+            out_raw(cur->ch, cur->len);
+            last_r = r;
+            last_c = c + 1;
+        }
+    }
+    if (g_out.len > (g_use_sync ? 8u : 0u)) out_raw("\x1b[0m", 4);
+    if (g_use_sync) out_raw("\x1b[?2026l", 8);
+
+    cell_t *tmp = g_prev_buf;
+    g_prev_buf = g_cur_buf;
+    g_cur_buf = tmp;
+    g_force_full = false;
+}
 
 static void ob_flush(void) {
     size_t off = 0;
@@ -343,7 +573,6 @@ static bool           g_term_raw = false;
 static volatile sig_atomic_t g_running = 1;
 static volatile sig_atomic_t g_resized = 0;
 
-static int            g_rows = 40, g_cols = 120;
 static long           g_page_size = 4096;
 
 static cpu_data_t     g_cpu;
@@ -448,7 +677,11 @@ static void free_all_mem(void) {
     free(g_proc_prev);
     free(g_tmp_view);
     free(g_tree_used);
+    free(g_cur_buf);
+    free(g_prev_buf);
     free(g_out.data);
+    g_cur_buf = NULL;
+    g_prev_buf = NULL;
     g_procs = NULL;
     g_view = NULL;
     g_proc_prev = NULL;
@@ -568,7 +801,9 @@ static void term_update_size(void) {
 
 static void term_restore(void) {
     if (g_term_raw) {
-        const char *seq = "\x1b[?1006l\x1b[?1002l\x1b[?25h\x1b[0m\x1b[?1049l";
+        const char *seq = g_is_linux_tty
+            ? "\x1b[?25h\x1b[0m\x1b[2J\x1b[H"
+            : "\x1b[?1006l\x1b[?1002l\x1b[?25h\x1b[0m\x1b[?1049l";
         ssize_t unused = write(STDOUT_FILENO, seq, strlen(seq));
         (void)unused;
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_orig_term);
@@ -588,7 +823,10 @@ static bool term_init(void) {
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0) return false;
     g_term_raw = true;
     atexit(term_restore);
-    const char *seq = "\x1b[?1049h\x1b[?25l\x1b[?1002h\x1b[?1006h\x1b[2J";
+    detect_term_caps();
+    const char *seq = g_is_linux_tty
+        ? "\x1b[?25l\x1b[2J"
+        : "\x1b[?1049h\x1b[?25l\x1b[?1002h\x1b[?1006h\x1b[2J";
     ssize_t unused = write(STDOUT_FILENO, seq, strlen(seq));
     (void)unused;
     term_update_size();
@@ -2262,7 +2500,6 @@ static void render_overlays(void) {
 
 static void render_frame(void) {
     ob_clear();
-    ob_raw("\x1b[?2026h", 8);
     ob_bg(C_BG);
     ob_fg(C_TEXT);
 
@@ -2318,7 +2555,7 @@ static void render_frame(void) {
 
     render_overlays();
     ob_reset();
-    ob_raw("\x1b[?2026l", 8);
+    screen_present();
     ob_flush();
 }
 
