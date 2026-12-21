@@ -33,6 +33,25 @@
 #define PATH_BUF        512
 #define SCRATCH_SZ      8192
 
+static const unsigned char g_ascii_lower[256] = {
+    0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+    0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f,
+    0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,0x29,0x2a,0x2b,0x2c,0x2d,0x2e,0x2f,
+    0x30,0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f,
+    0x40,0x61,0x62,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6c,0x6d,0x6e,0x6f,
+    0x70,0x71,0x72,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x5b,0x5c,0x5d,0x5e,0x5f,
+    0x60,0x61,0x62,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6c,0x6d,0x6e,0x6f,
+    0x70,0x71,0x72,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x7b,0x7c,0x7d,0x7e,0x7f,
+    0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x8b,0x8c,0x8d,0x8e,0x8f,
+    0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f,
+    0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xa9,0xaa,0xab,0xac,0xad,0xae,0xaf,
+    0xb0,0xb1,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xbb,0xbc,0xbd,0xbe,0xbf,
+    0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xcb,0xcc,0xcd,0xce,0xcf,
+    0xd0,0xd1,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xdb,0xdc,0xdd,0xde,0xdf,
+    0xe0,0xe1,0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xeb,0xec,0xed,0xee,0xef,
+    0xf0,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe,0xff
+};
+
 typedef struct { uint8_t r, g, b; } rgb_t;
 
 static const rgb_t C_BG        = { 28,  25,  24 };
@@ -185,40 +204,114 @@ static void ob_reserve(size_t extra) {
     g_out.cap = ncap;
 }
 
-static void out_raw(const char *s, size_t n) {
+static inline void out_raw(const char *s, size_t n) {
     ob_reserve(n);
     memcpy(g_out.data + g_out.len, s, n);
     g_out.len += n;
 }
 
-static void out_fmt(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void out_fmt(const char *fmt, ...) {
-    ob_reserve(128);
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(g_out.data + g_out.len, g_out.cap - g_out.len, fmt, ap);
-    va_end(ap);
-    if (n < 0) return;
-    if ((size_t)n >= g_out.cap - g_out.len) {
-        ob_reserve((size_t)n + 16);
-        va_start(ap, fmt);
-        n = vsnprintf(g_out.data + g_out.len, g_out.cap - g_out.len, fmt, ap);
-        va_end(ap);
+static inline char *put_uint(char *p, unsigned int v) {
+    if (v >= 100) {
+        *p++ = (char)('0' + (v / 100));
+        v %= 100;
+        *p++ = (char)('0' + (v / 10));
+        *p++ = (char)('0' + (v % 10));
+    } else if (v >= 10) {
+        *p++ = (char)('0' + (v / 10));
+        *p++ = (char)('0' + (v % 10));
+    } else {
+        *p++ = (char)('0' + v);
     }
-    if (n > 0) g_out.len += (size_t)n;
+    return p;
+}
+
+static inline char *put_int_any(char *p, int v) {
+    char tmp[16];
+    int i = 0;
+    unsigned int u = (unsigned int)v;
+    if (v < 0) {
+        *p++ = '-';
+        u = (unsigned int)(-v);
+    }
+    if (u == 0) {
+        *p++ = '0';
+        return p;
+    }
+    while (u > 0) {
+        tmp[i++] = (char)('0' + (u % 10));
+        u /= 10;
+    }
+    while (i > 0) *p++ = tmp[--i];
+    return p;
+}
+
+static inline void out_move_seq(int r, int c) {
+    char tmp[32];
+    char *p = tmp;
+    *p++ = '\x1b';
+    *p++ = '[';
+    p = put_int_any(p, r);
+    *p++ = ';';
+    p = put_int_any(p, c);
+    *p++ = 'H';
+    out_raw(tmp, (size_t)(p - tmp));
+}
+
+static inline void out_rgb_seq(bool is_bg, rgb_t c) {
+    char tmp[24];
+    char *p = tmp;
+    *p++ = '\x1b';
+    *p++ = '[';
+    *p++ = is_bg ? '4' : '3';
+    *p++ = '8';
+    *p++ = ';';
+    *p++ = '2';
+    *p++ = ';';
+    p = put_uint(p, c.r);
+    *p++ = ';';
+    p = put_uint(p, c.g);
+    *p++ = ';';
+    p = put_uint(p, c.b);
+    *p++ = 'm';
+    out_raw(tmp, (size_t)(p - tmp));
+}
+
+static inline void out_ansi_sgr2(int a, int b) {
+    char tmp[16];
+    char *p = tmp;
+    *p++ = '\x1b';
+    *p++ = '[';
+    p = put_uint(p, (unsigned int)a);
+    *p++ = ';';
+    p = put_uint(p, (unsigned int)b);
+    *p++ = 'm';
+    out_raw(tmp, (size_t)(p - tmp));
+}
+
+static inline void out_ansi_sgr1(int a) {
+    char tmp[12];
+    char *p = tmp;
+    *p++ = '\x1b';
+    *p++ = '[';
+    p = put_uint(p, (unsigned int)a);
+    *p++ = 'm';
+    out_raw(tmp, (size_t)(p - tmp));
 }
 
 static void ob_clear(void) {
     g_out.len = 0;
     screen_ensure_size();
+    cell_t blank;
+    blank.ch[0] = ' ';
+    blank.ch[1] = 0;
+    blank.ch[2] = 0;
+    blank.ch[3] = 0;
+    blank.len = 1;
+    blank.attr = 0;
+    blank.fg = C_TEXT;
+    blank.bg = C_BG;
     size_t total = (size_t)g_buf_rows * (size_t)g_buf_cols;
-    for (size_t i = 0; i < total; i++) {
-        g_cur_buf[i].ch[0] = ' ';
-        g_cur_buf[i].len = 1;
-        g_cur_buf[i].attr = 0;
-        g_cur_buf[i].fg = C_TEXT;
-        g_cur_buf[i].bg = C_BG;
-    }
+    for (size_t i = 0; i < total; i++) g_cur_buf[i] = blank;
     g_cur_r = 0;
     g_cur_c = 0;
     g_cur_fg = C_TEXT;
@@ -319,8 +412,9 @@ static void screen_present(void) {
     uint8_t last_attr = 0;
 
     for (int r = 0; r < g_buf_rows; r++) {
+        size_t row_off = (size_t)r * (size_t)g_buf_cols;
         for (int c = 0; c < g_buf_cols; c++) {
-            size_t idx = (size_t)r * (size_t)g_buf_cols + (size_t)c;
+            size_t idx = row_off + (size_t)c;
             cell_t *cur = &g_cur_buf[idx];
             cell_t *prv = &g_prev_buf[idx];
             if (!g_force_full &&
@@ -332,7 +426,7 @@ static void screen_present(void) {
                 continue;
             }
             if (r != last_r || c != last_c) {
-                out_fmt("\x1b[%d;%dH", r + 1, c + 1);
+                out_move_seq(r + 1, c + 1);
             }
             if (!have_attr || cur->attr != last_attr) {
                 if (cur->attr & 2) out_raw("\x1b[4m", 4);
@@ -346,29 +440,29 @@ static void screen_present(void) {
             }
             if (g_is_linux_tty) {
                 int fg16 = rgb_to_ansi16(cur->fg);
-                if (cur->attr & 1 && fg16 < 8) fg16 += 8;
+                if ((cur->attr & 1) && fg16 < 8) fg16 += 8;
                 if (!have_fg || fg16 != last_fg16) {
-                    if (fg16 >= 8) out_fmt("\x1b[1;%dm", 30 + (fg16 - 8));
-                    else out_fmt("\x1b[22;%dm", 30 + fg16);
+                    if (fg16 >= 8) out_ansi_sgr2(1, 30 + (fg16 - 8));
+                    else out_ansi_sgr2(22, 30 + fg16);
                     last_fg16 = fg16;
                     have_fg = true;
                 }
                 int bg16 = rgb_eq(cur->bg, C_BG) ? -1 : 4;
                 if (!have_bg || bg16 != last_bg16) {
                     if (bg16 < 0) out_raw("\x1b[49m", 5);
-                    else out_fmt("\x1b[%dm", 40 + bg16);
+                    else out_ansi_sgr1(40 + bg16);
                     last_bg16 = bg16;
                     have_bg = true;
                 }
             } else {
                 if (!have_fg || !rgb_eq(cur->fg, last_fg)) {
-                    out_fmt("\x1b[38;2;%u;%u;%um", cur->fg.r, cur->fg.g, cur->fg.b);
+                    out_rgb_seq(false, cur->fg);
                     last_fg = cur->fg;
                     have_fg = true;
                 }
                 if (!have_bg || !rgb_eq(cur->bg, last_bg)) {
                     if (rgb_eq(cur->bg, C_BG)) out_raw("\x1b[49m", 5);
-                    else out_fmt("\x1b[48;2;%u;%u;%um", cur->bg.r, cur->bg.g, cur->bg.b);
+                    else out_rgb_seq(true, cur->bg);
                     last_bg = cur->bg;
                     have_bg = true;
                 }
@@ -516,6 +610,7 @@ typedef struct {
 typedef struct {
     uint64_t utime;
     uint64_t stime;
+    uint64_t starttime;
     uint64_t rss_pages;
     uint64_t vsize_b;
     uint64_t mem_b;
@@ -535,8 +630,23 @@ typedef struct {
 
 typedef struct {
     pid_t    pid;
+    uid_t    uid;
     uint64_t ticks;
-} proc_prev_t;
+    uint64_t starttime;
+    char     user[16];
+    char     cmd[80];
+} proc_cache_slot_t;
+
+typedef struct {
+    proc_cache_slot_t *slots;
+    size_t             cap;
+    size_t             len;
+} proc_cache_map_t;
+
+typedef struct {
+    pid_t pid;
+    int   idx;
+} pid_idx_slot_t;
 
 typedef struct {
     uid_t uid;
@@ -589,18 +699,23 @@ static bool           g_net_auto = true;
 static bool           g_net_zero = false;
 static bool           g_net_sync = false;
 
-static proc_entry_t  *g_procs = NULL;
-static proc_entry_t **g_view = NULL;
-static proc_prev_t   *g_proc_prev = NULL;
-static proc_entry_t **g_tmp_view = NULL;
-static uint8_t       *g_tree_used = NULL;
-static int            g_proc_cap = 0;
-static int            g_proc_count = 0;
-static int            g_view_count = 0;
-static int            g_proc_prev_count = 0;
-static uint64_t       g_prev_total_ticks = 0;
-static uint64_t       g_cur_total_ticks = 0;
-static uid_cache_t    g_uid_cache[UID_CACHE_SIZE];
+static proc_entry_t    *g_procs = NULL;
+static proc_entry_t   **g_view = NULL;
+static proc_entry_t   **g_tmp_view = NULL;
+static proc_cache_map_t g_prev_map = {0};
+static proc_cache_map_t g_cur_map = {0};
+static pid_idx_slot_t  *g_tree_pid_map = NULL;
+static size_t           g_tree_pid_cap = 0;
+static int             *g_tree_head = NULL;
+static int             *g_tree_next = NULL;
+static uint8_t         *g_tree_has_parent = NULL;
+static int              g_tree_arr_cap = 0;
+static int              g_proc_cap = 0;
+static int              g_proc_count = 0;
+static int              g_view_count = 0;
+static uint64_t         g_prev_total_ticks = 0;
+static uint64_t         g_cur_total_ticks = 0;
+static uid_cache_t      g_uid_cache[UID_CACHE_SIZE];
 
 static bool           g_show_cpu  = true;
 static bool           g_show_gpu  = true;
@@ -654,29 +769,120 @@ static const sig_item_t g_signals[] = {
 };
 #define NUM_SIG_ITEMS ((int)(sizeof(g_signals) / sizeof(g_signals[0])))
 
+static inline uint32_t hash_pid(pid_t pid) {
+    uint32_t x = (uint32_t)pid;
+    x = ((x >> 16) ^ x) * 0x45d9f3bu;
+    x = ((x >> 16) ^ x) * 0x45d9f3bu;
+    x = (x >> 16) ^ x;
+    return x;
+}
+
+static void pcm_ensure(proc_cache_map_t *m, size_t need) {
+    size_t want_cap = 256;
+    while (want_cap < need * 2) want_cap *= 2;
+    if (m->cap >= want_cap) return;
+    free(m->slots);
+    m->slots = calloc(want_cap, sizeof(proc_cache_slot_t));
+    if (!m->slots) _exit(1);
+    m->cap = want_cap;
+    m->len = 0;
+}
+
+static inline void pcm_reset(proc_cache_map_t *m) {
+    if (m->cap > 0) memset(m->slots, 0, m->cap * sizeof(proc_cache_slot_t));
+    m->len = 0;
+}
+
+static proc_cache_slot_t *pcm_find(const proc_cache_map_t *m, pid_t pid) {
+    if (m->cap == 0 || pid <= 0) return NULL;
+    size_t mask = m->cap - 1;
+    size_t idx = hash_pid(pid) & mask;
+    while (m->slots[idx].pid != 0) {
+        if (m->slots[idx].pid == pid) return &m->slots[idx];
+        idx = (idx + 1) & mask;
+    }
+    return NULL;
+}
+
+static void pcm_insert(proc_cache_map_t *m, const proc_entry_t *pe) {
+    if ((m->len + 1) * 2 >= m->cap) {
+        size_t ncap = m->cap ? m->cap * 2 : 256;
+        proc_cache_slot_t *ns = calloc(ncap, sizeof(proc_cache_slot_t));
+        if (!ns) _exit(1);
+        size_t mask = ncap - 1;
+        for (size_t i = 0; i < m->cap; i++) {
+            if (m->slots[i].pid != 0) {
+                size_t idx = hash_pid(m->slots[i].pid) & mask;
+                while (ns[idx].pid != 0) idx = (idx + 1) & mask;
+                ns[idx] = m->slots[i];
+            }
+        }
+        free(m->slots);
+        m->slots = ns;
+        m->cap = ncap;
+    }
+    size_t mask = m->cap - 1;
+    size_t idx = hash_pid(pe->pid) & mask;
+    while (m->slots[idx].pid != 0) idx = (idx + 1) & mask;
+    proc_cache_slot_t *s = &m->slots[idx];
+    s->pid = pe->pid;
+    s->uid = pe->uid;
+    s->ticks = pe->utime + pe->stime;
+    s->starttime = pe->starttime;
+    memcpy(s->user, pe->user, sizeof(s->user));
+    memcpy(s->cmd, pe->cmd, sizeof(s->cmd));
+    m->len++;
+}
+
 static void ensure_proc_cap(int need) {
     if (need <= g_proc_cap) return;
     int ncap = g_proc_cap ? g_proc_cap * 2 : 128;
     while (ncap < need) ncap *= 2;
-    proc_entry_t  *np  = realloc(g_procs, (size_t)ncap * sizeof(proc_entry_t));
-    proc_entry_t **nv  = realloc(g_view, (size_t)ncap * sizeof(proc_entry_t *));
-    proc_prev_t   *npp = realloc(g_proc_prev, (size_t)ncap * sizeof(proc_prev_t));
-    proc_entry_t **nt  = realloc(g_tmp_view, (size_t)ncap * sizeof(proc_entry_t *));
-    if (!np || !nv || !npp || !nt) _exit(1);
+    proc_entry_t  *np = realloc(g_procs, (size_t)ncap * sizeof(proc_entry_t));
+    proc_entry_t **nv = realloc(g_view, (size_t)ncap * sizeof(proc_entry_t *));
+    proc_entry_t **nt = realloc(g_tmp_view, (size_t)ncap * sizeof(proc_entry_t *));
+    if (!np || !nv || !nt) _exit(1);
     g_procs = np;
     g_view = nv;
-    g_proc_prev = npp;
     g_tmp_view = nt;
-    if (g_tree_used) { uint8_t *nu = realloc(g_tree_used, (size_t)ncap); if (!nu) _exit(1); g_tree_used = nu; }
     g_proc_cap = ncap;
+    pcm_ensure(&g_cur_map, (size_t)ncap);
+    pcm_ensure(&g_prev_map, (size_t)ncap);
+}
+
+static void ensure_tree_cap(int n) {
+    if (n > g_tree_arr_cap) {
+        int ncap = g_tree_arr_cap ? g_tree_arr_cap * 2 : 128;
+        while (ncap < n) ncap *= 2;
+        int *nh = realloc(g_tree_head, (size_t)ncap * sizeof(int));
+        int *nn = realloc(g_tree_next, (size_t)ncap * sizeof(int));
+        uint8_t *hp = realloc(g_tree_has_parent, (size_t)ncap);
+        if (!nh || !nn || !hp) _exit(1);
+        g_tree_head = nh;
+        g_tree_next = nn;
+        g_tree_has_parent = hp;
+        g_tree_arr_cap = ncap;
+    }
+    size_t want_map = 256;
+    while (want_map < (size_t)n * 2) want_map *= 2;
+    if (want_map > g_tree_pid_cap) {
+        pid_idx_slot_t *nm = realloc(g_tree_pid_map, want_map * sizeof(pid_idx_slot_t));
+        if (!nm) _exit(1);
+        g_tree_pid_map = nm;
+        g_tree_pid_cap = want_map;
+    }
 }
 
 static void free_all_mem(void) {
     free(g_procs);
     free(g_view);
-    free(g_proc_prev);
     free(g_tmp_view);
-    free(g_tree_used);
+    free(g_prev_map.slots);
+    free(g_cur_map.slots);
+    free(g_tree_pid_map);
+    free(g_tree_head);
+    free(g_tree_next);
+    free(g_tree_has_parent);
     free(g_cur_buf);
     free(g_prev_buf);
     free(g_out.data);
@@ -684,11 +890,17 @@ static void free_all_mem(void) {
     g_prev_buf = NULL;
     g_procs = NULL;
     g_view = NULL;
-    g_proc_prev = NULL;
     g_tmp_view = NULL;
-    g_tree_used = NULL;
+    g_prev_map.slots = NULL;
+    g_cur_map.slots = NULL;
+    g_tree_pid_map = NULL;
+    g_tree_head = NULL;
+    g_tree_next = NULL;
+    g_tree_has_parent = NULL;
     g_out.data = NULL;
     g_proc_cap = 0;
+    g_tree_arr_cap = 0;
+    g_tree_pid_cap = 0;
 }
 
 static double now_sec(void) {
@@ -767,11 +979,14 @@ static void fmt_uptime(double sec, char *out, size_t n) {
                   (unsigned long)h, (unsigned long)m, (unsigned long)s);
 }
 
-static bool str_contains_ci(const char *hay, const char *needle) {
-    if (!*needle) return true;
-    size_t nlen = strlen(needle);
-    for (; *hay; hay++) {
-        if (strncasecmp(hay, needle, nlen) == 0) return true;
+static bool str_contains_ci_fast(const char *hay, const char *ndl_low, size_t nlen) {
+    if (nlen == 0) return true;
+    unsigned char first = (unsigned char)ndl_low[0];
+    for (const char *h = hay; *h; h++) {
+        if (g_ascii_lower[(unsigned char)*h] != first) continue;
+        size_t j = 1;
+        while (j < nlen && h[j] && g_ascii_lower[(unsigned char)h[j]] == (unsigned char)ndl_low[j]) j++;
+        if (j == nlen) return true;
     }
     return false;
 }
@@ -965,6 +1180,18 @@ static void read_battery(void) {
     }
 }
 
+static inline uint64_t parse_u64_adv(const char **pp) {
+    const char *p = *pp;
+    while (*p == ' ' || *p == '\t') p++;
+    uint64_t v = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10u + (uint64_t)(*p - '0');
+        p++;
+    }
+    *pp = p;
+    return v;
+}
+
 static void collect_cpu(double dt) {
     if (read_file_fast("/proc/stat", g_scratch, SCRATCH_SZ) <= 0) return;
 
@@ -973,17 +1200,22 @@ static void collect_cpu(double dt) {
     while (line && strncmp(line, "cpu", 3) == 0) {
         int idx = -1;
         if (line[3] == ' ') idx = 0;
-        else if (isdigit((unsigned char)line[3])) {
+        else if (line[3] >= '0' && line[3] <= '9') {
             idx = atoi(line + 3) + 1;
             if (idx > cores) cores = idx;
         }
         if (idx >= 0 && idx <= MAX_CORES) {
             core_stat_t cs = {0};
-            char *p = strchr(line, ' ');
+            const char *p = strchr(line, ' ');
             if (p) {
-                sscanf(p, " %lu %lu %lu %lu %lu %lu %lu %lu",
-                       &cs.user, &cs.nice, &cs.sys, &cs.idle,
-                       &cs.iowait, &cs.irq, &cs.softirq, &cs.steal);
+                cs.user    = parse_u64_adv(&p);
+                cs.nice    = parse_u64_adv(&p);
+                cs.sys     = parse_u64_adv(&p);
+                cs.idle    = parse_u64_adv(&p);
+                cs.iowait  = parse_u64_adv(&p);
+                cs.irq     = parse_u64_adv(&p);
+                cs.softirq = parse_u64_adv(&p);
+                cs.steal   = parse_u64_adv(&p);
                 uint64_t prev_idle = g_cpu.prev[idx].idle + g_cpu.prev[idx].iowait;
                 uint64_t cur_idle  = cs.idle + cs.iowait;
                 uint64_t prev_tot  = g_cpu.prev[idx].user + g_cpu.prev[idx].nice +
@@ -1157,28 +1389,33 @@ static void collect_gpus(void) {
 }
 
 static void collect_mem(void) {
-    if (read_file_fast("/proc/meminfo", g_scratch, 8192) <= 0) return;
-    char *line = g_scratch;
-    while (line) {
-        uint64_t v = 0;
-        if (sscanf(line, "MemTotal: %lu", &v) == 1) g_mem.total_kb = v;
-        else if (sscanf(line, "MemFree: %lu", &v) == 1) g_mem.free_kb = v;
-        else if (sscanf(line, "MemAvailable: %lu", &v) == 1) g_mem.avail_kb = v;
-        else if (sscanf(line, "Buffers: %lu", &v) == 1) g_mem.buffers_kb = v;
-        else if (sscanf(line, "Cached: %lu", &v) == 1) g_mem.cached_kb = v;
-        else if (sscanf(line, "SReclaimable: %lu", &v) == 1) g_mem.sreclaim_kb = v;
-        else if (sscanf(line, "SwapTotal: %lu", &v) == 1) g_mem.swap_total_kb = v;
-        else if (sscanf(line, "SwapFree: %lu", &v) == 1) g_mem.swap_free_kb = v;
+    if (read_file_fast("/proc/meminfo", g_scratch, SCRATCH_SZ) <= 0) return;
+    const char *line = g_scratch;
+    while (line && *line) {
+        if (line[0] == 'M' && line[1] == 'e' && line[2] == 'm') {
+            if (strncmp(line + 3, "Total:", 6) == 0) { const char *p = line + 9; g_mem.total_kb = parse_u64_adv(&p); }
+            else if (strncmp(line + 3, "Free:", 5) == 0) { const char *p = line + 8; g_mem.free_kb = parse_u64_adv(&p); }
+            else if (strncmp(line + 3, "Available:", 10) == 0) { const char *p = line + 13; g_mem.avail_kb = parse_u64_adv(&p); }
+        } else if (line[0] == 'B' && strncmp(line, "Buffers:", 8) == 0) {
+            const char *p = line + 8; g_mem.buffers_kb = parse_u64_adv(&p);
+        } else if (line[0] == 'C' && strncmp(line, "Cached:", 7) == 0) {
+            const char *p = line + 7; g_mem.cached_kb = parse_u64_adv(&p);
+        } else if (line[0] == 'S') {
+            if (strncmp(line, "SReclaimable:", 13) == 0) { const char *p = line + 13; g_mem.sreclaim_kb = parse_u64_adv(&p); }
+            else if (strncmp(line, "SwapTotal:", 10) == 0) { const char *p = line + 10; g_mem.swap_total_kb = parse_u64_adv(&p); }
+            else if (strncmp(line, "SwapFree:", 9) == 0) { const char *p = line + 9; g_mem.swap_free_kb = parse_u64_adv(&p); }
+        }
         line = strchr(line, '\n');
         if (line) line++;
     }
     if (g_mem.total_kb > 0) {
         uint64_t used = g_mem.total_kb > g_mem.avail_kb ? g_mem.total_kb - g_mem.avail_kb : 0;
         uint64_t cached = g_mem.cached_kb + g_mem.buffers_kb + g_mem.sreclaim_kb;
-        g_mem.used_pct   = 100.0 * (double)used / (double)g_mem.total_kb;
-        g_mem.avail_pct  = 100.0 * (double)g_mem.avail_kb / (double)g_mem.total_kb;
-        g_mem.cached_pct = 100.0 * (double)cached / (double)g_mem.total_kb;
-        g_mem.free_pct   = 100.0 * (double)g_mem.free_kb / (double)g_mem.total_kb;
+        double inv = 100.0 / (double)g_mem.total_kb;
+        g_mem.used_pct   = (double)used * inv;
+        g_mem.avail_pct  = (double)g_mem.avail_kb * inv;
+        g_mem.cached_pct = (double)cached * inv;
+        g_mem.free_pct   = (double)g_mem.free_kb * inv;
         if (g_mem.cached_pct > 100.0) g_mem.cached_pct = 100.0;
     }
     if (g_mem.swap_total_kb > 0)
@@ -1357,21 +1594,17 @@ static void collect_net(double dt) {
     if (g_net_sel >= g_net_count) g_net_sel = 0;
 }
 
-static uint64_t lookup_prev_ticks(pid_t pid) {
-    int lo = 0, hi = g_proc_prev_count - 1;
-    while (lo <= hi) {
-        int mid = (lo + hi) >> 1;
-        if (g_proc_prev[mid].pid == pid) return g_proc_prev[mid].ticks;
-        if (g_proc_prev[mid].pid < pid) lo = mid + 1;
-        else hi = mid - 1;
+static inline pid_t parse_pid_dir(const char *s, size_t *out_len) {
+    pid_t v = 0;
+    size_t i = 0;
+    if (s[0] < '1' || s[0] > '9') return 0;
+    while (s[i] >= '0' && s[i] <= '9') {
+        v = v * 10 + (pid_t)(s[i] - '0');
+        i++;
     }
-    return 0;
-}
-
-static int cmp_proc_prev(const void *a, const void *b) {
-    const proc_prev_t *pa = (const proc_prev_t *)a;
-    const proc_prev_t *pb = (const proc_prev_t *)b;
-    return (pa->pid > pb->pid) - (pa->pid < pb->pid);
+    if (s[i] != '\0') return 0;
+    *out_len = i;
+    return v;
 }
 
 static void collect_procs(void) {
@@ -1384,17 +1617,20 @@ static void collect_procs(void) {
                         ? (g_cur_total_ticks - g_prev_total_ticks) : 1;
     double ncpu = g_cpu.num_cores > 0 ? (double)g_cpu.num_cores : 1.0;
 
+    pcm_reset(&g_cur_map);
+
     int count = 0;
     struct dirent *de;
     char buf[2048], path[PATH_BUF];
 
     while ((de = readdir(d)) != NULL) {
-        if (!isdigit((unsigned char)de->d_name[0])) continue;
-        pid_t pid = (pid_t)atoi(de->d_name);
-        if (pid <= 0) continue;
+        size_t nlen = 0;
+        pid_t pid = parse_pid_dir(de->d_name, &nlen);
+        if (pid <= 0 || nlen > 32) continue;
 
         ensure_proc_cap(count + 1);
-        snprintf(path, sizeof(path), "%.255s/stat", de->d_name);
+        memcpy(path, de->d_name, nlen);
+        memcpy(path + nlen, "/stat", 6);
         int fd = openat(dfd, path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
         ssize_t n = read(fd, buf, sizeof(buf) - 1);
@@ -1403,8 +1639,19 @@ static void collect_procs(void) {
         buf[n] = '\0';
 
         proc_entry_t *pe = &g_procs[count];
-        memset(pe, 0, sizeof(*pe));
         pe->pid = pid;
+        pe->ppid = 0;
+        pe->utime = 0;
+        pe->stime = 0;
+        pe->starttime = 0;
+        pe->rss_pages = 0;
+        pe->vsize_b = 0;
+        pe->uid = 0;
+        pe->cpu_pct = 0.0f;
+        pe->threads = 0;
+        pe->nice_val = 0;
+        pe->depth = 0;
+        pe->tree_last = 0;
 
         char *lp = strchr(buf, '(');
         char *rp = strrchr(buf, ')');
@@ -1425,6 +1672,7 @@ static void collect_procs(void) {
             else if (field == 15) pe->stime = strtoull(p, &next, 10);
             else if (field == 19) pe->nice_val = (int8_t)strtol(p, &next, 10);
             else if (field == 20) pe->threads = (uint16_t)strtol(p, &next, 10);
+            else if (field == 22) pe->starttime = strtoull(p, &next, 10);
             else if (field == 23) pe->vsize_b = strtoull(p, &next, 10);
             else if (field == 24) { pe->rss_pages = strtoull(p, &next, 10); break; }
             if (next == p) {
@@ -1438,43 +1686,47 @@ static void collect_procs(void) {
 
         pe->mem_b = pe->rss_pages * (uint64_t)g_page_size;
         uint64_t cur_ticks = pe->utime + pe->stime;
-        uint64_t prev_ticks = lookup_prev_ticks(pid);
-        if (prev_ticks > 0 && cur_ticks >= prev_ticks && dt_total > 0) {
-            double pct = 100.0 * (double)(cur_ticks - prev_ticks) / (double)dt_total;
+        proc_cache_slot_t *prev = pcm_find(&g_prev_map, pid);
+        bool same_proc = (prev && prev->starttime == pe->starttime);
+
+        if (same_proc && cur_ticks >= prev->ticks && dt_total > 0) {
+            double pct = 100.0 * (double)(cur_ticks - prev->ticks) / (double)dt_total;
             pe->cpu_pct = (float)(g_per_core ? pct : pct * ncpu);
-        }
-
-        struct stat st;
-        if (fstatat(dfd, de->d_name, &st, 0) == 0) {
-            pe->uid = st.st_uid;
-            copy_str(pe->user, sizeof(pe->user), lookup_uid(st.st_uid));
-        }
-
-        snprintf(path, sizeof(path), "%.255s/cmdline", de->d_name);
-        fd = openat(dfd, path, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            ssize_t cn = read(fd, pe->cmd, sizeof(pe->cmd) - 1);
-            close(fd);
-            if (cn > 0) {
-                for (ssize_t i = 0; i < cn - 1; i++) {
-                    if (pe->cmd[i] == '\0') pe->cmd[i] = ' ';
-                }
-                pe->cmd[cn] = '\0';
+            pe->uid = prev->uid;
+            memcpy(pe->user, prev->user, sizeof(pe->user));
+            memcpy(pe->cmd, prev->cmd, sizeof(pe->cmd));
+        } else {
+            pe->user[0] = '\0';
+            pe->cmd[0] = '\0';
+            struct stat st;
+            if (fstatat(dfd, de->d_name, &st, 0) == 0) {
+                pe->uid = st.st_uid;
+                copy_str(pe->user, sizeof(pe->user), lookup_uid(st.st_uid));
             }
+            memcpy(path + nlen, "/cmdline", 9);
+            fd = openat(dfd, path, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                ssize_t cn = read(fd, pe->cmd, sizeof(pe->cmd) - 1);
+                close(fd);
+                if (cn > 0) {
+                    for (ssize_t i = 0; i < cn - 1; i++) {
+                        if (pe->cmd[i] == '\0') pe->cmd[i] = ' ';
+                    }
+                    pe->cmd[cn] = '\0';
+                }
+            }
+            if (!pe->cmd[0]) copy_str(pe->cmd, sizeof(pe->cmd), pe->comm);
         }
-        if (!pe->cmd[0]) copy_str(pe->cmd, sizeof(pe->cmd), pe->comm);
+
+        pcm_insert(&g_cur_map, pe);
         count++;
     }
     closedir(d);
 
     g_proc_count = count;
-    g_proc_prev_count = count;
-    for (int i = 0; i < count; i++) {
-        g_proc_prev[i].pid = g_procs[i].pid;
-        g_proc_prev[i].ticks = g_procs[i].utime + g_procs[i].stime;
-    }
-    if (count > 1)
-        qsort(g_proc_prev, (size_t)g_proc_prev_count, sizeof(proc_prev_t), cmp_proc_prev);
+    proc_cache_map_t tmp = g_prev_map;
+    g_prev_map = g_cur_map;
+    g_cur_map = tmp;
 }
 
 static int cmp_proc_ptr(const void *a, const void *b) {
@@ -1507,18 +1759,25 @@ static int cmp_proc_ptr(const void *a, const void *b) {
     return g_sort_rev ? -r : r;
 }
 
-static void build_tree_recursive(pid_t ppid, int depth, int scnt, int *out_cnt) {
-    int last = -1;
-    for (int i = 0; i < scnt; i++) {
-        if (!g_tree_used[i] && g_tmp_view[i]->ppid == ppid) last = i;
+static int tree_pid_lookup(pid_t pid, size_t mask) {
+    if (pid <= 0) return -1;
+    size_t idx = hash_pid(pid) & mask;
+    while (g_tree_pid_map[idx].pid != 0) {
+        if (g_tree_pid_map[idx].pid == pid) return g_tree_pid_map[idx].idx;
+        idx = (idx + 1) & mask;
     }
-    for (int i = 0; i < scnt && *out_cnt < g_proc_cap; i++) {
-        if (g_tree_used[i] || g_tmp_view[i]->ppid != ppid) continue;
-        g_tree_used[i] = 1;
-        g_tmp_view[i]->depth = depth;
-        g_tmp_view[i]->tree_last = (i == last);
-        g_view[(*out_cnt)++] = g_tmp_view[i];
-        if (depth < 10) build_tree_recursive(g_tmp_view[i]->pid, depth + 1, scnt, out_cnt);
+    return -1;
+}
+
+static void build_tree_fast(int idx, int depth, int *out_cnt) {
+    int c = g_tree_head[idx];
+    while (c >= 0 && *out_cnt < g_proc_cap) {
+        int nxt = g_tree_next[c];
+        g_tmp_view[c]->depth = (uint8_t)depth;
+        g_tmp_view[c]->tree_last = (nxt < 0);
+        g_view[(*out_cnt)++] = g_tmp_view[c];
+        if (depth < 10) build_tree_fast(c, depth + 1, out_cnt);
+        c = nxt;
     }
 }
 
@@ -1528,17 +1787,28 @@ static void rebuild_proc_view(void) {
         g_sel_idx = 0;
         return;
     }
+    char filter_low[FILTER_MAX];
+    size_t flen = 0;
+    if (g_filter[0]) {
+        flen = strlen(g_filter);
+        if (flen >= sizeof(filter_low)) flen = sizeof(filter_low) - 1;
+        for (size_t i = 0; i < flen; i++) {
+            filter_low[i] = (char)g_ascii_lower[(unsigned char)g_filter[i]];
+        }
+        filter_low[flen] = '\0';
+    }
+
     int n = 0;
     for (int i = 0; i < g_proc_count; i++) {
         proc_entry_t *pe = &g_procs[i];
         pe->depth = 0;
-        if (g_filter[0]) {
+        if (flen > 0) {
             char pbuf[16];
             snprintf(pbuf, sizeof(pbuf), "%d", pe->pid);
-            if (!str_contains_ci(pe->comm, g_filter) &&
-                !str_contains_ci(pe->cmd, g_filter) &&
-                !str_contains_ci(pe->user, g_filter) &&
-                !str_contains_ci(pbuf, g_filter)) {
+            if (!str_contains_ci_fast(pe->comm, filter_low, flen) &&
+                !str_contains_ci_fast(pe->cmd, filter_low, flen) &&
+                !str_contains_ci_fast(pe->user, filter_low, flen) &&
+                !str_contains_ci_fast(pbuf, filter_low, flen)) {
                 continue;
             }
         }
@@ -1546,29 +1816,34 @@ static void rebuild_proc_view(void) {
     }
     if (n > 1) qsort(g_tmp_view, (size_t)n, sizeof(proc_entry_t *), cmp_proc_ptr);
 
-    if (g_tree_mode && !g_filter[0]) {
-        if (!g_tree_used) g_tree_used = calloc((size_t)g_proc_cap, 1);
-        if (!g_tree_used) return;
-        memset(g_tree_used, 0, (size_t)n);
+    if (g_tree_mode && flen == 0) {
+        ensure_tree_cap(n);
+        size_t mask = g_tree_pid_cap - 1;
+        memset(g_tree_pid_map, 0, g_tree_pid_cap * sizeof(pid_idx_slot_t));
+        for (int i = 0; i < n; i++) {
+            g_tree_head[i] = -1;
+            g_tree_next[i] = -1;
+            g_tree_has_parent[i] = 0;
+            size_t slot = hash_pid(g_tmp_view[i]->pid) & mask;
+            while (g_tree_pid_map[slot].pid != 0) slot = (slot + 1) & mask;
+            g_tree_pid_map[slot].pid = g_tmp_view[i]->pid;
+            g_tree_pid_map[slot].idx = i;
+        }
+        for (int i = n - 1; i >= 0; i--) {
+            int p_idx = tree_pid_lookup(g_tmp_view[i]->ppid, mask);
+            if (p_idx >= 0 && p_idx != i) {
+                g_tree_has_parent[i] = 1;
+                g_tree_next[i] = g_tree_head[p_idx];
+                g_tree_head[p_idx] = i;
+            }
+        }
         int out_cnt = 0;
         for (int i = 0; i < n && out_cnt < g_proc_cap; i++) {
-            if (g_tree_used[i]) continue;
-            bool has_parent = false;
-            if (g_tmp_view[i]->ppid > 0) {
-                for (int j = 0; j < n; j++) {
-                    if (g_tmp_view[j]->pid == g_tmp_view[i]->ppid && j != i) {
-                        has_parent = true;
-                        break;
-                    }
-                }
-            }
-            if (!has_parent) {
-                g_tree_used[i] = 1;
-                g_tmp_view[i]->depth = 0;
-                g_tmp_view[i]->tree_last = true;
-                g_view[out_cnt++] = g_tmp_view[i];
-                build_tree_recursive(g_tmp_view[i]->pid, 1, n, &out_cnt);
-            }
+            if (g_tree_has_parent[i]) continue;
+            g_tmp_view[i]->depth = 0;
+            g_tmp_view[i]->tree_last = 1;
+            g_view[out_cnt++] = g_tmp_view[i];
+            build_tree_fast(i, 1, &out_cnt);
         }
         g_view_count = out_cnt;
     } else {
@@ -1662,22 +1937,7 @@ static void draw_bar(int y, int x, int w, double pct) {
 }
 
 static void draw_solid_bar(int y, int x, int w, double pct) {
-    if (w <= 0) return;
-    if (pct < 0.0) pct = 0.0;
-    if (pct > 100.0) pct = 100.0;
-    int filled = (int)((pct / 100.0) * (double)w + 0.5);
-    if (pct >= 0.5 && filled == 0) filled = 1;
-    if (filled > w) filled = w;
-    ob_move(y, x);
-    for (int i = 0; i < w; i++) {
-        if (i < filled) {
-            ob_fg(heat_color(100.0 * (double)(i + 1) / (double)w));
-            ob_str("█");
-        } else {
-            ob_fg(C_DARK_BAR);
-            ob_str("─");
-        }
-    }
+    draw_bar(y, x, w, pct);
 }
 
 static double hist_max_visible(const hist_t *h, int samples) {
@@ -1847,10 +2107,10 @@ static void render_cpu_panel(int y, int x, int w, int h) {
     char tail[40];
     if (g_cpu.has_temp && g_cpu.has_power)
         snprintf(tail, sizeof(tail), "%3.0f%% %3.0f°C %4.1fW",
-                            g_cpu.total_usage, g_cpu.temp_c, g_cpu.power_w);
+                 g_cpu.total_usage, g_cpu.temp_c, g_cpu.power_w);
     else if (g_cpu.has_temp)
         snprintf(tail, sizeof(tail), "%3.0f%% %3.0f°C",
-                            g_cpu.total_usage, g_cpu.temp_c);
+                 g_cpu.total_usage, g_cpu.temp_c);
     else
         snprintf(tail, sizeof(tail), "%3.0f%%", g_cpu.total_usage);
     int tdisp = utf8_width(tail);
@@ -2371,12 +2631,12 @@ static void render_proc_panel(int y, int x, int w, int h) {
     ob_bg(C_BG);
 
     if (g_view_count > list_h && list_h > 2) {
-        int max_off = g_view_count - list_h;
+        int m_off = g_view_count - list_h;
         int thumb_h = (list_h * list_h) / g_view_count;
         if (thumb_h < 2) thumb_h = 2;
         if (thumb_h > list_h - 1) thumb_h = list_h - 1;
         int track = list_h - thumb_h;
-        int thumb_y = (track > 0 && max_off > 0) ? (g_scroll_off * track + max_off / 2) / max_off : 0;
+        int thumb_y = (track > 0 && m_off > 0) ? (g_scroll_off * track + m_off / 2) / m_off : 0;
         if (thumb_y < 0) thumb_y = 0;
         if (thumb_y > track) thumb_y = track;
         for (int s = 0; s < list_h; s++) {
@@ -2621,8 +2881,7 @@ static void handle_mouse_event(int btn, int mx, int my, char term) {
             g_scroll_off++;
             g_follow_sel = false;
         }
-    }
-    else if ((btn & 32) && g_dragging_sb) {
+    } else if ((btn & 32) && g_dragging_sb) {
         scroll_to_mouse_y(ry);
     } else if (btn == 0 && term == 'M') {
         if (g_view_count > g_proc_list_h &&
